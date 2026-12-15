@@ -1,0 +1,177 @@
+<div align="center">
+
+# GramDrive
+
+**Private, encrypted backup for your photos and files, stored in your own Telegram account, with a second account as a safety net.**
+
+![Status](https://img.shields.io/badge/status-early%20beta-orange)
+![Flutter](https://img.shields.io/badge/Flutter-3.50-02569B?logo=flutter&logoColor=white)
+![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20Android%20%7C%20macOS-blue)
+![Tests](https://img.shields.io/badge/tests-46%20passing-brightgreen)
+![Telemetry](https://img.shields.io/badge/telemetry-none-success)
+
+</div>
+
+GramDrive turns the Telegram account you already have into a personal cloud drive. Your files live in **private channels that only you can see**, optionally **sealed with encryption before they leave your device**, and can be **copied to a second Telegram account** so that losing one account never means losing your files.
+
+There is no GramDrive server. Your device talks straight to Telegram.
+
+> **Early beta.** GramDrive is being built and tested step by step. Keep another copy of anything you cannot afford to lose, and read [Responsible use](#responsible-use) first.
+
+---
+
+## Why GramDrive
+
+Telegram gives generous free storage, but a Telegram account can be locked or banned without warning, and **everything an account owns is deleted with it**. Most "Telegram as a drive" tools use one account and hope for the best.
+
+GramDrive is built around that risk:
+
+- **Two accounts, two copies.** A *vault* account holds your files. An optional *mirror* account keeps its own copy, made **inside Telegram's servers** (nothing is uploaded twice).
+- **Either one can take over.** If one account is lost, the other still has everything, and you can add a new one in a few taps. If both work, you can swap their roles.
+- **Slow and steady by design.** Uploads follow a daily allowance that ramps up gently and is shared by all your devices. This avoids the bursts that get new accounts flagged.
+
+## Highlights
+
+| | |
+|---|---|
+| **Private and encrypted** | Optional client-side encryption (Argon2id passphrase, per-file keys, XChaCha20-Poly1305 in 1 MB chunks) with a recovery key. File names and the index are sealed too. Tampering is detected. |
+| **Two-account mirroring** | Server-side copy to a second account. Add it any time, swap roles, or replace a lost account without re-uploading. |
+| **Works across devices** | Sign in on a new phone or PC and recover your whole drive from Telegram. Changes from different devices merge safely. |
+| **A real drive in This PC** | Mount your files as a drive in Windows Explorer (WinFsp and rclone), with streaming reads and a local cache that is wiped when you unmount. |
+| **Made for photos** | Media wall with zoom, timeline-style browsing, full-screen viewer, video thumbnails, fast previews, and previews that stay encrypted on disk. |
+| **Organised your way** | Virtual folders (instant rename and move, no re-upload), Trash with 30-day recovery, search, seven view modes. |
+| **Upload that explains itself** | Queue that survives restarts, live progress, speed and time left, pause, retry, drag and drop. |
+| **Automatic backup** | Watch folders (and the camera folder on Android) and back them up on their own. Never deletes anything. |
+| **Protects against mistakes** | Mass-delete guard, duplicate-post protection, backup verification, large-file splitting that resumes where it stopped. |
+
+## How it works
+
+```mermaid
+flowchart LR
+    You[Your device<br/>GramDrive] -->|TDLib, your own API key| V[(Vault channels<br/>Telegram account A)]
+    V -. copied inside Telegram .-> M[(Mirror channels<br/>Telegram account B)]
+    You -->|WebDAV, this PC only| D[Drive in This PC]
+    D --> You
+    V --- I[Encrypted index<br/>pinned in the channel]
+    I -->|rebuilds your drive| N[New device]
+```
+
+- **Index.** A small encrypted file pinned in your channel lists every folder and file. A new device downloads it and your whole drive appears. Nothing important lives only on one device.
+- **Files.** Each file is one Telegram message (large files are split into parts under 2 GB and shown as one). With encryption on, Telegram only ever sees random-looking data.
+- **Mirror.** Accounts are tied together in the index, so GramDrive always knows which copy is which.
+
+## Built to avoid account bans
+
+Nothing can guarantee a Telegram account is never restricted, but GramDrive avoids the behaviour that triggers restrictions:
+
+- **Your own API key** (never a shared one) and **no telemetry**, so there is no pattern to link users.
+- **A daily upload allowance** that starts small and grows, shared across all your devices, with random pauses between files and parts.
+- **Respects "slow down" replies** from Telegram and waits as long as it is told.
+- **Mirrors by server-side copy**, which halves upload traffic compared with uploading twice.
+- **Spaced-out channel creation**, appears "offline" while syncing, and searches run on your device, never against Telegram.
+
+## Platform status
+
+| Platform | Status |
+|---|---|
+| Windows | Built and used daily. Includes the drive in This PC. |
+| Android | Builds and installs. Background upload and camera backup are in place; broader testing is ongoing. |
+| macOS | Code included, **not yet tested** (needs a Mac). |
+| iOS, Linux | Not targeted yet. |
+
+## Getting started
+
+### 1. You need
+
+- [Flutter](https://docs.flutter.dev/get-started/install) (3.50 or newer)
+- A Telegram **API ID and API hash** of your own: sign in at [my.telegram.org](https://my.telegram.org), choose *API development tools*, and create an app
+- Windows: Visual Studio Build Tools with the C++ desktop workload. Android: the Android SDK
+
+### 2. Add your API credentials
+
+```bash
+cp secrets.example.json secrets.json
+```
+
+Open `secrets.json` and fill in `TG_API_ID` and `TG_API_HASH`. This file is ignored by git and never leaves your machine.
+
+### 3. Run it
+
+```bash
+flutter pub get
+flutter run --dart-define-from-file=secrets.json
+```
+
+### 4. Build
+
+```bash
+# Android (one APK per processor type)
+flutter build apk --release --split-per-abi --dart-define-from-file=secrets.json
+
+# Windows
+flutter build windows --release --dart-define-from-file=secrets.json
+```
+
+The Android build bundles the Telegram library (TDLib). **On Windows, TDLib must be built once** and placed in `windows/tdlib/windows-x64/tdjson.dll`; see [Building TDLib for Windows](#building-tdlib-for-windows).
+
+### Building TDLib for Windows
+
+GramDrive uses [TDLib](https://github.com/tdlib/td), Telegram's official client library. The Android package ships ready-made binaries. For Windows, build `tdjson.dll` from the TDLib commit that matches the `handy_tdlib` package, following [TDLib's build instructions](https://github.com/tdlib/td#building), and copy it to `windows/tdlib/windows-x64/`. Build in a folder path **without spaces**, or the dependency builder fails.
+
+### The drive in This PC (optional)
+
+In **Settings**, press **Mount in This PC**. GramDrive installs [WinFsp](https://winfsp.dev) and [rclone](https://rclone.org) for you (Windows asks permission once) and shows your files as a normal drive. It listens only on your computer, behind a password that is created per install.
+
+## Project layout
+
+```
+lib/
+  telegram/    TDLib client, sign-in, account handling
+  drive/       index, uploads, mirroring, trash, recovery, safety checks
+  crypto/      encryption (keys, chunks, index sealing)
+  dav/         local WebDAV server and the Windows/macOS drive mount
+  ui/          screens: files, upload, settings, sign-in flow, viewer
+test/          46 automated tests (encryption, index merge, recovery, safety)
+```
+
+Run the tests with `flutter test`.
+
+## Roadmap
+
+- [x] Two-account mirroring, swap and replace, recovery on a new device
+- [x] Encryption, Trash, media wall, viewer, upload progress, drive in This PC
+- [x] Mass-delete guard and duplicate-post protection
+- [ ] File versions and a "check my drive" health screen
+- [ ] App lock (PIN and biometrics), Wi-Fi-only and quiet-hours uploads
+- [ ] Reliable background photo backup with "free up space"
+- [ ] Timeline, favourites and albums, in-app video player
+- [ ] Imports (Google Photos, Telegram chats, links) and offline export
+- [ ] Tray icon, notifications, more languages, Android Files app
+
+## FAQ
+
+**Can I lose my files?** Telegram can lock an account at any time. That is exactly why the mirror account exists. For anything irreplaceable, also keep a copy outside Telegram.
+
+**Do I need Telegram Premium?** No. Files over 2 GB are split into parts and put back together automatically.
+
+**Can Telegram or GramDrive read my files?** With encryption on, only you can: files are sealed on your device before upload, and GramDrive has no server. Without encryption, files are stored as they are in your private channels.
+
+**What if I forget my passphrase?** Use the recovery key shown when you set up encryption. If you lose both, the encrypted files cannot be opened by anyone.
+
+**Is it allowed?** GramDrive uses Telegram's public API with your own credentials. Telegram's terms still apply to how you use your account. See below.
+
+## Responsible use
+
+GramDrive is an independent project. It is **not affiliated with, endorsed by, or sponsored by Telegram**. You are responsible for following [Telegram's Terms of Service](https://telegram.org/tos) and for the content you store. Do not use GramDrive for anything illegal or to host content you do not have the right to store. The software is provided as it is, with no warranty.
+
+## Contributing
+
+Issues and ideas are welcome. Please run `flutter analyze` and `flutter test` before opening a pull request, and never include API keys, sessions or personal files in an issue or commit. To report a security problem, use the repository's private *Report a vulnerability* option instead of a public issue.
+
+## Acknowledgements
+
+GramDrive was shaped by studying open-source projects in this space, including Telegrive, TDrive, Telegram-Drive, teledrive, NoBuf, Tele2Drive, craft_cloud and folded-app. Their ideas inspired parts of the design; GramDrive's code is its own. It is built on [Flutter](https://flutter.dev), [TDLib](https://github.com/tdlib/td) (via `handy_tdlib`), and the open-source Flutter packages listed in `pubspec.yaml`. The Inter typeface is included under the SIL Open Font License (see `assets/fonts/OFL.txt`).
+
+## License
+
+See [LICENSE](LICENSE).
