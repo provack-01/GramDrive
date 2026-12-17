@@ -30,6 +30,7 @@ int entryFingerprint(DriveEntry e) {
   h = _mix(h, e.supersededAt.hashCode);
   h = _mix(h, e.modifiedAt.hashCode);
   h = _mix(h, e.favorite ? 1 : 2);
+  h = _mix(h, e.archived ? 3 : 4);
   h = _mix(h, e.takenAt.hashCode);
   h = _mix(h, e.lineage.hashCode);
   h = _mix(h, e.aspect.hashCode);

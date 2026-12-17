@@ -11,10 +11,12 @@ import 'package:material_ui/material_ui.dart';
 
 import '../drive/drive_controller.dart';
 import '../drive/drive_state.dart';
+import '../drive/search.dart';
 import '../telegram/account.dart';
 import 'theme.dart';
 import '../drive/delete_guard.dart';
 import 'delete_dialog.dart';
+import 'doc_viewer.dart';
 import 'transfers.dart';
 import 'versions_dialog.dart';
 import 'viewer.dart';
@@ -163,6 +165,7 @@ class _DriveBrowserState extends State<DriveBrowser> {
   SortKey sortKey = SortKey.name;
   bool ascending = true;
   String query = '';
+  final filter = SearchFilter();
   final selected = <String>{};
   String? galleryId;
   bool inTrash = false;
@@ -180,6 +183,14 @@ class _DriveBrowserState extends State<DriveBrowser> {
   final _search = TextEditingController();
 
   DriveController get d => widget.drive;
+
+  /// Words typed, or any filter chosen.
+  bool get _searching => query.trim().isNotEmpty || filter.active;
+
+  bool _passes(DriveEntry e) =>
+      matchesText(e, query) &&
+      matchesFilter(e, filter,
+          kindOf: categoryOf, now: DateTime.now(), mirrorExpected: d.mirrorReady);
 
   @override
   void dispose() {
@@ -223,14 +234,12 @@ class _DriveBrowserState extends State<DriveBrowser> {
   }
 
   List<_Item> _items() {
-    final q = query.trim().toLowerCase();
-    final folders = q.isEmpty && !inTrash ? d.subfolders(folder) : <String>[];
+    final folders = !_searching && !inTrash ? d.subfolders(folder) : <String>[];
     final files = (inTrash
             ? d.trashed
-            : q.isEmpty
+            : !_searching
                 ? d.entriesIn(folder)
-                : d.liveEntries.where((e) =>
-                    '${e.folder}/${e.name}'.toLowerCase().contains(q)))
+                : d.liveEntries.where(_passes))
         .toList();
     int cmp(DriveEntry a, DriveEntry b) {
       final r = switch (sortKey) {
@@ -460,13 +469,27 @@ class _DriveBrowserState extends State<DriveBrowser> {
             child: const Text('Rename'),
           ),
           SimpleDialogOption(
+            onPressed: () => Navigator.pop(context, 'offline'),
+            child: Text(d.offlineFolders.contains(DriveController.cleanPath(path))
+                ? 'Stop keeping on this device'
+                : 'Keep on this device'),
+          ),
+          SimpleDialogOption(
             onPressed: () => Navigator.pop(context, 'delete'),
             child: const Text('Delete (must be empty)'),
           ),
         ],
       ),
     );
-    if (action == 'rename') {
+    if (action == 'offline') {
+      if (d.offlineFolders.contains(DriveController.cleanPath(path))) {
+        await d.removeFolderOffline(path);
+        _toast('Removed from this device. Everything is still in your drive.');
+      } else {
+        await d.keepFolderOffline(path);
+        _toast('Saving this folder on this device. New files in it are added too.');
+      }
+    } else if (action == 'rename') {
       final name = await _ask('Rename folder', 'Name', initial: _label(path));
       if (name == null || name.trim().isEmpty) return;
       final parent = path.contains('/')
@@ -509,6 +532,7 @@ class _DriveBrowserState extends State<DriveBrowser> {
       );
       return;
     }
+    if (openDocument(context, d, e)) return;
     showDialog<void>(
       context: context,
       builder: (context) => _FilePreview(
@@ -554,7 +578,7 @@ class _DriveBrowserState extends State<DriveBrowser> {
             !inTrash &&
             selected.isEmpty &&
             !selectMode &&
-            query.isEmpty;
+            !_searching;
         return PopScope(
           canPop: atTop,
           onPopInvokedWithResult: (didPop, _) {
@@ -563,9 +587,10 @@ class _DriveBrowserState extends State<DriveBrowser> {
               if (selected.isNotEmpty || selectMode) {
                 selected.clear();
                 selectMode = false;
-              } else if (query.isNotEmpty) {
+              } else if (_searching) {
                 query = '';
                 _search.clear();
+                filter.clear();
               } else if (inTrash) {
                 inTrash = false;
               } else if (folder.contains('/')) {
@@ -701,6 +726,111 @@ class _DriveBrowserState extends State<DriveBrowser> {
     }
   }
 
+  Future<void> _showFilters() async {
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (context) => StatefulBuilder(
+        builder: (context, setSheet) {
+          void change(void Function() fn) {
+            setState(fn);
+            setSheet(() {});
+          }
+
+          Widget chips<T>(List<(String, T)> options, bool Function(T) selected, void Function(T) toggle) =>
+              Wrap(spacing: 8, runSpacing: 4, children: [
+                for (final (label, value) in options)
+                  FilterChip(
+                    label: Text(label),
+                    selected: selected(value),
+                    onSelected: (_) => change(() => toggle(value)),
+                  ),
+              ]);
+
+          Widget heading(String t) => Padding(
+                padding: const EdgeInsets.only(top: 14, bottom: 6),
+                child: Text(t, style: const TextStyle(fontWeight: FontWeight.w600)),
+              );
+
+          return SafeArea(
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.fromLTRB(20, 8, 20, 20),
+              child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                Row(children: [
+                  const Expanded(child: Text('Narrow the search', style: TextStyle(fontSize: 18, fontWeight: FontWeight.w600))),
+                  TextButton(
+                    onPressed: filter.active ? () => change(filter.clear) : null,
+                    child: const Text('Clear all'),
+                  ),
+                ]),
+                heading('Type'),
+                chips<String>(
+                  const [('Photos', 'photos'), ('Videos', 'videos'), ('Documents', 'docs'), ('Other', 'other')],
+                  filter.kinds.contains,
+                  (k) {
+                    final next = {...filter.kinds};
+                    if (!next.remove(k)) next.add(k);
+                    filter.kinds = next;
+                  },
+                ),
+                heading('When'),
+                chips<DateFilter>(
+                  const [
+                    ('Past week', DateFilter.week),
+                    ('Past month', DateFilter.month),
+                    ('Past year', DateFilter.year),
+                  ],
+                  (v) => filter.date == v,
+                  (v) => filter.date = filter.date == v ? DateFilter.any : v,
+                ),
+                heading('Size'),
+                chips<SizeFilter>(
+                  const [
+                    ('Over 10 MB', SizeFilter.over10),
+                    ('Over 100 MB', SizeFilter.over100),
+                    ('Over 1 GB', SizeFilter.over1000),
+                  ],
+                  (v) => filter.size == v,
+                  (v) => filter.size = filter.size == v ? SizeFilter.any : v,
+                ),
+                heading('Other'),
+                Wrap(spacing: 8, children: [
+                  FilterChip(
+                    label: const Text('Starred'),
+                    selected: filter.starredOnly,
+                    onSelected: (v) => change(() => filter.starredOnly = v),
+                  ),
+                  if (d.mirrorReady)
+                    FilterChip(
+                      label: const Text('Not in both accounts yet'),
+                      selected: filter.oneCopyOnly,
+                      onSelected: (v) => change(() => filter.oneCopyOnly = v),
+                    ),
+                ]),
+                if (d.albumList.isNotEmpty) ...[
+                  heading('In album'),
+                  chips<String>(
+                    [for (final a in d.albumList) (a, a)],
+                    (a) => filter.album == a,
+                    (a) => filter.album = filter.album == a ? null : a,
+                  ),
+                ],
+                const SizedBox(height: 16),
+                SizedBox(
+                  width: double.infinity,
+                  child: FilledButton(
+                    onPressed: () => Navigator.pop(context),
+                    child: const Text('Show results'),
+                  ),
+                ),
+              ]),
+            ),
+          );
+        },
+      ),
+    );
+  }
+
   // ---- Header ---------------------------------------------------------------
 
   Widget _searchField(ColorScheme scheme) {
@@ -724,16 +854,27 @@ class _DriveBrowserState extends State<DriveBrowser> {
           borderRadius: BorderRadius.circular(28),
           borderSide: BorderSide(color: scheme.primary, width: 2),
         ),
-        suffixIcon: query.isEmpty
-            ? null
-            : IconButton(
-                tooltip: 'Clear search',
-                icon: const Icon(Icons.close),
-                onPressed: () => setState(() {
-                  query = '';
-                  _search.clear();
-                }),
-              ),
+        suffixIcon: Row(mainAxisSize: MainAxisSize.min, children: [
+          if (query.isNotEmpty)
+            IconButton(
+              tooltip: 'Clear search',
+              icon: const Icon(Icons.close),
+              onPressed: () => setState(() {
+                query = '';
+                _search.clear();
+              }),
+            ),
+          IconButton(
+            tooltip: filter.active ? 'Filters (${filter.count} on)' : 'Filters',
+            icon: Badge(
+              isLabelVisible: filter.active,
+              label: Text('${filter.count}'),
+              child: const Icon(Icons.tune),
+            ),
+            onPressed: _showFilters,
+          ),
+          const SizedBox(width: 4),
+        ]),
       ),
       onChanged: (v) {
         // Wait for a pause in typing before filtering.
@@ -1044,6 +1185,29 @@ class _DriveBrowserState extends State<DriveBrowser> {
               ] else ...[
                 action(Icons.drive_file_move_outlined, 'Move',
                     none ? null : () => _move(Set.of(selected))),
+                () {
+                  final chosen = [
+                    for (final e in d.state.entries)
+                      if (selected.contains(e.id)) e,
+                  ];
+                  final allKept = chosen.isNotEmpty && chosen.every(d.isChosenOffline);
+                  return action(
+                    allKept ? Icons.cloud_off_outlined : Icons.download_for_offline_outlined,
+                    allKept ? 'Remove from this device' : 'Keep on this device',
+                    none
+                        ? null
+                        : () async {
+                            if (allKept) {
+                              await d.removeOffline(chosen.map((e) => e.id));
+                              _toast('Removed from this device. They are still in your drive.');
+                            } else {
+                              await d.keepOffline(chosen.map((e) => e.id));
+                              _toast('Saving ${chosen.length} on this device…');
+                            }
+                            clear();
+                          },
+                  );
+                }(),
                 if (one != null) action(Icons.download_outlined, 'Save copy', () => _restore(one)),
                 if (one != null) action(Icons.drive_file_rename_outline, 'Rename', () => _rename(one)),
                 if (one != null && d.versionsOfEntry(one).length > 1)
@@ -1159,7 +1323,7 @@ class _DriveBrowserState extends State<DriveBrowser> {
               ? 'Folder'
               : '${formatSize(e!.size)}  ·  ${_date(e)}'
                   '${e.encrypted ? '  ·  encrypted' : ''}'
-                  '${query.isNotEmpty && e.folder.isNotEmpty ? '  ·  ${e.folder}' : ''}'),
+                  '${_searching && e.folder.isNotEmpty ? '  ·  ${e.folder}' : ''}'),
       trailing: dense && e != null ? Text(formatSize(e.size)) : null,
       onTap: () => item.isFolder
           ? setState(() {
@@ -1287,13 +1451,12 @@ class _DriveBrowserState extends State<DriveBrowser> {
 
   /// Photos and videos in this folder and everything inside it.
   List<DriveEntry> _wallEntries() {
-    final q = query.trim().toLowerCase();
     final base = DriveController.cleanPath(folder);
     final source = inTrash ? d.trashed : d.liveEntries;
     final out = source.where((e) {
       final kind = categoryOf(e.name);
       if (kind != 'photos' && kind != 'videos') return false;
-      if (q.isNotEmpty) return '${e.folder}/${e.name}'.toLowerCase().contains(q);
+      if (_searching) return _passes(e);
       if (inTrash || base.isEmpty) return true;
       final f = DriveController.cleanPath(e.folder);
       return f == base || f.startsWith('$base/');
@@ -1348,7 +1511,7 @@ class _DriveBrowserState extends State<DriveBrowser> {
   }
 
   Widget _emptyFor({bool media = false}) {
-    if (query.isNotEmpty) {
+    if (_searching) {
       return _emptyState(
         icon: Icons.search_off,
         title: 'Nothing matches "$query"',

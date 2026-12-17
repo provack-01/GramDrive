@@ -7,6 +7,9 @@ import 'package:material_ui/material_ui.dart';
 import '../drive/drive_controller.dart';
 import '../drive/drive_state.dart';
 import 'album_dialogs.dart';
+import 'media_actions.dart';
+import 'photo_edit_page.dart';
+import '../media/photo_edit.dart';
 import 'theme.dart';
 import 'versions_dialog.dart';
 import 'video_page.dart';
@@ -85,6 +88,7 @@ class _MediaViewerState extends State<MediaViewer> {
   DateTime _lastHover = DateTime.fromMillisecondsSinceEpoch(0);
   double _dragY = 0;
   final _focus = FocusNode();
+  Timer? _slides;
 
   /// How long the buttons stay before they fade away by themselves.
   static const _linger = Duration(seconds: 3);
@@ -100,6 +104,7 @@ class _MediaViewerState extends State<MediaViewer> {
   @override
   void dispose() {
     _hideTimer?.cancel();
+    _slides?.cancel();
     widget.drive.removeListener(_onDrive);
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
     _pages.dispose();
@@ -194,6 +199,58 @@ class _MediaViewerState extends State<MediaViewer> {
     return KeyEventResult.handled;
   }
 
+  /// Moves on by itself every few seconds, with the buttons out of the way.
+  /// Videos are skipped past quickly; a touch stops it.
+  void _startSlideshow() {
+    _slides?.cancel();
+    setState(() => _chrome = false);
+    _applySystemBars();
+    _slides = Timer.periodic(const Duration(seconds: 4), (_) {
+      final list = widget.entries();
+      if (_index >= list.length - 1) {
+        _stopSlideshow();
+        return;
+      }
+      _go(1);
+    });
+    setState(() {});
+  }
+
+  void _stopSlideshow() {
+    if (_slides == null) return;
+    _slides!.cancel();
+    _slides = null;
+    if (mounted) setState(() {});
+  }
+
+  Future<void> _more(String action, DriveEntry e) async {
+    switch (action) {
+      case 'info':
+        _info(e);
+      case 'save':
+        widget.onSave(e);
+      case 'archive':
+        await widget.drive.setArchived([e.id], !e.archived);
+        if (mounted) {
+          toast(context, e.archived ? 'Archived. It is hidden from the timeline.' : 'Brought back to the timeline.');
+        }
+      case 'slideshow':
+        _startSlideshow();
+      case 'edit':
+        Navigator.of(context).push(MaterialPageRoute<void>(
+          builder: (_) => PhotoEditPage(drive: widget.drive, entry: e),
+        ));
+      case 'offline':
+        if (widget.drive.isChosenOffline(e)) {
+          await widget.drive.removeOffline([e.id]);
+          if (mounted) toast(context, 'Removed from this device. It is still in your drive.');
+        } else {
+          await widget.drive.keepOffline([e.id]);
+          if (mounted) toast(context, 'Saving on this device…');
+        }
+    }
+  }
+
   Future<void> _album(DriveEntry e) async {
     final name = await pickAlbum(context, widget.drive);
     if (name == null) return;
@@ -216,7 +273,9 @@ class _MediaViewerState extends State<MediaViewer> {
       onKeyEvent: _key,
       child: Scaffold(
         backgroundColor: Colors.black.withValues(alpha: fade),
-        body: MouseRegion(
+        body: Listener(
+          onPointerDown: (_) => _stopSlideshow(),
+          child: MouseRegion(
           // A mouse that moves brings the buttons back, like a video player.
           onHover: (_) {
             final now = DateTime.now();
@@ -337,12 +396,16 @@ class _MediaViewerState extends State<MediaViewer> {
                 onFavorite: () =>
                     widget.drive.setFavorite([current.id], !current.favorite),
                 onAlbum: () => _album(current),
-                onInfo: () => _info(current),
-                onSave: () => widget.onSave(current),
+                onShare: () => shareCopy(context, widget.drive, current),
                 onDelete: () => widget.onDelete(current),
+                archived: current.archived,
+                kept: widget.drive.isChosenOffline(current),
+                canEdit: canEdit(current.name),
+                onMore: (a) => _more(a, current),
               ),
             ),
           ]),
+        ),
         ),
       ),
     );
@@ -362,6 +425,8 @@ class _MediaViewerState extends State<MediaViewer> {
           _row('Folder', e.folder.isEmpty ? 'Top level' : e.folder),
           _row('Protection', e.encrypted ? 'Encrypted' : 'Not encrypted'),
           _row('Copies', e.mirrorMsgIds.isNotEmpty ? 'Vault and mirror' : 'Vault only'),
+          _row('On this device',
+              widget.drive.isKeptOffline(e) ? 'Yes, opens without the internet' : 'No'),
           _row('Versions', '${widget.drive.versionsOfEntry(e).length}'),
         ]),
         actions: [
@@ -442,30 +507,31 @@ class _BottomBar extends StatelessWidget {
     required this.favorite,
     required this.onFavorite,
     required this.onAlbum,
-    required this.onInfo,
-    required this.onSave,
+    required this.onShare,
     required this.onDelete,
+    required this.archived,
+    required this.kept,
+    required this.canEdit,
+    required this.onMore,
   });
-  final bool favorite;
-  final VoidCallback onFavorite, onAlbum, onInfo, onSave, onDelete;
+  final bool favorite, archived, kept, canEdit;
+  final VoidCallback onFavorite, onAlbum, onShare, onDelete;
+  final ValueChanged<String> onMore;
+
+  Widget _label(IconData icon, String label, {Color? color}) => ConstrainedBox(
+        constraints: const BoxConstraints(minHeight: 56),
+        child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [
+          Icon(icon, color: color ?? Colors.white),
+          const SizedBox(height: 2),
+          Text(label, style: TextStyle(color: color ?? Colors.white70, fontSize: 11)),
+        ]),
+      );
 
   Widget _action(IconData icon, String label, VoidCallback onTap, {Color? color}) {
     return Expanded(
       child: Tooltip(
         message: label,
-        child: InkResponse(
-          onTap: onTap,
-          radius: 36,
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(minHeight: 56),
-            child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [
-              Icon(icon, color: color ?? Colors.white),
-              const SizedBox(height: 2),
-              Text(label,
-                  style: TextStyle(color: color ?? Colors.white70, fontSize: 11)),
-            ]),
-          ),
-        ),
+        child: InkResponse(onTap: onTap, radius: 36, child: _label(icon, label, color: color)),
       ),
     );
   }
@@ -495,9 +561,29 @@ class _BottomBar extends StatelessWidget {
                   color: favorite ? const Color(0xFFFFC107) : null,
                 ),
                 _action(Icons.photo_album_outlined, 'Album', onAlbum),
-                _action(Icons.info_outline, 'Details', onInfo),
-                _action(Icons.download_outlined, 'Save', onSave),
+                _action(Icons.ios_share, 'Share', onShare),
                 _action(Icons.delete_outline, 'Trash', onDelete),
+                Expanded(
+                  child: PopupMenuButton<String>(
+                    tooltip: 'More',
+                    onSelected: onMore,
+                    itemBuilder: (_) => [
+                      const PopupMenuItem(value: 'info', child: Text('Details')),
+                      const PopupMenuItem(value: 'save', child: Text('Save a copy')),
+                      PopupMenuItem(
+                        value: 'archive',
+                        child: Text(archived ? 'Bring back to the timeline' : 'Archive (hide from timeline)'),
+                      ),
+                      if (canEdit) const PopupMenuItem(value: 'edit', child: Text('Edit photo')),
+                      const PopupMenuItem(value: 'slideshow', child: Text('Slideshow')),
+                      PopupMenuItem(
+                        value: 'offline',
+                        child: Text(kept ? 'Remove from this device' : 'Keep on this device'),
+                      ),
+                    ],
+                    child: _label(Icons.more_horiz, 'More'),
+                  ),
+                ),
               ]),
             ),
           ),

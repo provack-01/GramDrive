@@ -5,13 +5,14 @@ import 'package:material_ui/material_ui.dart';
 
 import '../drive/drive_controller.dart';
 import '../drive/drive_state.dart';
+import '../drive/memories.dart';
 import '../drive/timeline.dart';
 import 'album_dialogs.dart';
 import 'media_actions.dart';
 import 'sections.dart';
 import 'viewer.dart';
 
-enum _Section { timeline, starred, albums }
+enum _Section { timeline, starred, albums, archive }
 
 /// Pictures and videos by date, your starred ones, and your albums.
 class PhotosPage extends StatefulWidget {
@@ -39,6 +40,7 @@ class _PhotosPageState extends State<PhotosPage> {
 
   static const _gap = 2.0;
   static const _headerHeight = 48.0;
+  static const _memoriesHeight = 168.0;
 
   @override
   void dispose() {
@@ -51,21 +53,24 @@ class _PhotosPageState extends State<PhotosPage> {
       _Section.timeline => d.mediaEntries,
       _Section.starred => d.favorites,
       _Section.albums => album == null ? const <DriveEntry>[] : d.inAlbum(album!),
+      _Section.archive => d.archivedMedia,
     };
     return base.toList();
   }
 
-  void _open(DriveEntry e, List<DriveEntry> flat) {
+  void _open(DriveEntry e, List<DriveEntry> flat, {List<DriveEntry>? only}) {
     if (selected.isNotEmpty) {
       _toggle(e);
       return;
     }
-    final at = flat.indexWhere((x) => x.id == e.id);
+    final at = (only ?? flat).indexWhere((x) => x.id == e.id);
     showMediaViewer(
       context,
       drive: d,
       // Read again each time: a file may be starred or removed while open.
-      entries: () => [for (final g in groupByDay(_current())) ...g.items],
+      entries: () => only != null
+          ? [for (final x in only) if (x.trashedAt == null) x]
+          : [for (final g in groupByDay(_current())) ...g.items],
       initialIndex: at < 0 ? 0 : at,
       onSave: (x) => saveCopy(context, d, x),
       onDelete: (x) => trashWithConfirm(context, d, {x.id}),
@@ -145,6 +150,7 @@ class _PhotosPageState extends State<PhotosPage> {
       _Section.timeline => 'Photos',
       _Section.starred => 'Starred',
       _Section.albums => album ?? 'Albums',
+      _Section.archive => 'Archive',
     };
     return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
       Padding(
@@ -157,6 +163,7 @@ class _PhotosPageState extends State<PhotosPage> {
           _Section.albums => album == null
               ? 'Groups of your own. They only list files; nothing is moved.'
               : null,
+          _Section.archive => 'Kept safe, but hidden from the timeline.',
         },
         leading: album != null
             ? IconButton(
@@ -185,6 +192,7 @@ class _PhotosPageState extends State<PhotosPage> {
               ButtonSegment(value: _Section.timeline, icon: Icon(Icons.photo_library_outlined), label: Text('Timeline')),
               ButtonSegment(value: _Section.starred, icon: Icon(Icons.star_border), label: Text('Starred')),
               ButtonSegment(value: _Section.albums, icon: Icon(Icons.photo_album_outlined), label: Text('Albums')),
+              ButtonSegment(value: _Section.archive, icon: Icon(Icons.archive_outlined), label: Text('Archive')),
             ],
             selected: {section},
             onSelectionChanged: (s) => setState(() {
@@ -273,6 +281,14 @@ class _PhotosPageState extends State<PhotosPage> {
                 },
               ),
             IconButton(
+              tooltip: section == _Section.archive ? 'Bring back to the timeline' : 'Archive',
+              icon: Icon(section == _Section.archive ? Icons.unarchive_outlined : Icons.archive_outlined),
+              onPressed: () async {
+                await d.setArchived(selected, section != _Section.archive);
+                if (mounted) setState(selected.clear);
+              },
+            ),
+            IconButton(
               tooltip: 'Move to Trash',
               icon: const Icon(Icons.delete_outline),
               onPressed: () async {
@@ -295,6 +311,7 @@ class _PhotosPageState extends State<PhotosPage> {
         _Section.timeline => ('No pictures or videos yet', 'Upload some and they show up here by date.'),
         _Section.starred => ('Nothing starred', 'Open a picture and tap the star to keep it close.'),
         _Section.albums => ('This album is empty', 'Select pictures anywhere and choose Add to album.'),
+        _Section.archive => ('Nothing archived', 'Archive screenshots and clutter to keep them out of the timeline.'),
       });
     }
     return _timeline(items);
@@ -321,11 +338,15 @@ class _PhotosPageState extends State<PhotosPage> {
     final flat = [for (final g in groups) ...g.items];
     final marks = monthMarks(groups);
     final now = DateTime.now();
+    final memories = section == _Section.timeline && album == null
+        ? memoriesFor(d.mediaEntries, now)
+        : const <Memory>[];
+    final stripHeight = memories.isEmpty ? 0.0 : _memoriesHeight;
     return LayoutBuilder(builder: (context, box) {
       final width = box.maxWidth - 28; // room for the scroll bar
       final grid = _grid(width);
       final offsets = <double>[];
-      var total = 0.0;
+      var total = stripHeight;
       for (final g in groups) {
         offsets.add(total);
         total += _groupExtent(g, width);
@@ -337,6 +358,7 @@ class _PhotosPageState extends State<PhotosPage> {
             controller: _scroll,
             cacheExtent: 600,
             slivers: [
+              if (memories.isNotEmpty) SliverToBoxAdapter(child: _memoriesStrip(memories)),
               for (final g in groups) ...[
                 SliverToBoxAdapter(
                   child: SizedBox(
@@ -510,6 +532,63 @@ class _PhotosPageState extends State<PhotosPage> {
             ),
         ]),
       ),
+    );
+  }
+
+  Widget _memoriesStrip(List<Memory> memories) {
+    final scheme = Theme.of(context).colorScheme;
+    return SizedBox(
+      height: _memoriesHeight,
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 8, 16, 6),
+          child: Text('On this day', style: Theme.of(context).textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w600)),
+        ),
+        Expanded(
+          child: ListView(
+            scrollDirection: Axis.horizontal,
+            padding: const EdgeInsets.symmetric(horizontal: 12),
+            children: [
+              for (final m in memories)
+                Padding(
+                  padding: const EdgeInsets.only(right: 10),
+                  child: InkWell(
+                    borderRadius: BorderRadius.circular(14),
+                    onTap: () => _open(m.items.first, m.items, only: m.items),
+                    child: SizedBox(
+                      width: 120,
+                      child: ClipRRect(
+                        borderRadius: BorderRadius.circular(14),
+                        child: Stack(fit: StackFit.expand, children: [
+                          ColoredBox(color: scheme.surfaceContainerHighest),
+                          if (d.thumbOf(m.items.first) != null)
+                            Image.memory(d.thumbOf(m.items.first)!, fit: BoxFit.cover, cacheWidth: 300, gaplessPlayback: true),
+                          const DecoratedBox(
+                            decoration: BoxDecoration(
+                              gradient: LinearGradient(
+                                begin: Alignment.bottomCenter,
+                                end: Alignment.center,
+                                colors: [Color(0xBB000000), Color(0x00000000)],
+                              ),
+                            ),
+                          ),
+                          Positioned(
+                            left: 8,
+                            right: 8,
+                            bottom: 8,
+                            child: Text('${m.title}\n${m.items.length} item${m.items.length == 1 ? '' : 's'}',
+                                style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w600, fontSize: 12.5)),
+                          ),
+                        ]),
+                      ),
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 6),
+      ]),
     );
   }
 

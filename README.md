@@ -7,7 +7,7 @@
 ![Status](https://img.shields.io/badge/status-early%20beta-orange)
 ![Flutter](https://img.shields.io/badge/Flutter-3.50-02569B?logo=flutter&logoColor=white)
 ![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20Android%20%7C%20macOS-blue)
-![Tests](https://img.shields.io/badge/tests-174%20passing-brightgreen)
+![Tests](https://img.shields.io/badge/tests-217%20passing-brightgreen)
 ![Telemetry](https://img.shields.io/badge/telemetry-none-success)
 
 </div>
@@ -49,6 +49,12 @@ GramDrive is built around that risk:
 | **Upload that explains itself** | Queue that survives restarts, live progress, speed and time left, pause, retry, drag and drop. |
 | **Automatic backup** | Watch folders (and the camera folder on Android) and back them up on their own. Never deletes anything. |
 | **Offline copy** | Save a full, readable copy of your drive on a disk of your own (with a list of every file and checksums you can verify with standard tools). Run it again any time and only new files are added. |
+| **Storage overview and self-checks** | See what is in your drive by type and year, how much is protected in both accounts, and what could be tidied. The drive also checks itself monthly or weekly: it proves every copy is still in Telegram, restores a few files, and tells you the result. |
+| **Offline files** | Keep chosen files or whole folders on a device so they open without the internet. Encrypted files stay encrypted on disk. New files in a kept folder are added automatically. |
+| **Search and filters** | Search by words and year, and narrow by type, date, size, star, album, or files not yet in both accounts. All on your device. |
+| **Memories, archive, slideshow, share** | An "On this day" strip, an archive that hides clutter from the timeline, a slideshow, and sharing a copy through the system share sheet (never a public link). |
+| **Documents, music and photo editing** | Read PDFs and text files and play music inside the app. Rotate, flip, crop and adjust a picture; the edit is saved as a new version and the original is kept. |
+| **Connection and help** | Optional proxy for places where Telegram is blocked, a manual update check, and a cleaned log you can copy for a bug report. |
 | **Duplicate finder** | Finds files stored more than once (even under different names), keeps the best copy with every star and album, and moves the extras to the Trash. |
 | **Protects against mistakes** | Mass-delete guard, duplicate-post protection, backup verification, large-file splitting that resumes where it stopped. |
 
@@ -139,7 +145,7 @@ lib/
   crypto/      encryption (keys, chunks, index sealing)
   dav/         local WebDAV server and the Windows/macOS drive mount
   ui/          screens: files, upload, settings, sign-in flow, viewer
-test/          174 automated tests (encryption, index merge, recovery, safety)
+test/          217 automated tests (encryption, index merge, recovery, safety)
 ```
 
 Run the tests with `flutter test`.
@@ -157,7 +163,8 @@ Run the tests with `flutter test`.
 - [ ] Imports (Google Photos, Telegram chats, links) and offline export
 - [x] Duplicate finder
 - [x] Offline export and Year / Month filing of new uploads
-- [ ] More languages, document text search
+- [x] Offline files, search filters, memories, archive, slideshow, share, document and music viewer, photo editing, proxy, update check, log
+- [ ] More languages (needs every on-screen text moved into translation files), search inside documents, look-alike photos
 
 ## FAQ
 

@@ -35,6 +35,7 @@ class DriveEntry {
     this.takenAt,
     this.favorite = false,
     List<String>? albums,
+    this.archived = false,
   })  : albums = albums ?? [],
         vaultMsgIds = vaultMsgIds ?? [],
         mirrorMsgIds = mirrorMsgIds ?? [],
@@ -89,6 +90,9 @@ class DriveEntry {
   /// Starred by the owner.
   bool favorite;
 
+  /// Kept, but hidden from the Photos timeline.
+  bool archived;
+
   /// Albums this file is in. Albums never move or copy anything: they only
   /// list files.
   List<String> albums;
@@ -126,6 +130,7 @@ class DriveEntry {
         'takenAt': takenAt,
         'favorite': favorite,
         'albums': albums,
+        'archived': archived,
       };
 
   factory DriveEntry.fromJson(Map<String, dynamic> j) => DriveEntry(
@@ -153,6 +158,7 @@ class DriveEntry {
         takenAt: j['takenAt'] as String?,
         favorite: j['favorite'] as bool? ?? false,
         albums: ((j['albums'] as List?) ?? []).cast<String>().toList(),
+        archived: j['archived'] as bool? ?? false,
       );
 }
 

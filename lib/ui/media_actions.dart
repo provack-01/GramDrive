@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
+import 'package:share_plus/share_plus.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../drive/delete_guard.dart';
@@ -93,5 +94,22 @@ Future<void> openWithOtherApp(
     }
   } catch (err) {
     if (context.mounted) toast(context, 'Could not open: $err');
+  }
+}
+
+/// Hands a copy of a file to the system's share sheet (messages, mail, other
+/// apps). It is a copy: nothing is made public and no link is created.
+Future<void> shareCopy(BuildContext context, DriveController d, DriveEntry e) async {
+  try {
+    toast(context, 'Getting ${e.name}…');
+    final file = await d.previewFile(e);
+    if (!context.mounted) return;
+    final box = context.findRenderObject() as RenderBox?;
+    await SharePlus.instance.share(ShareParams(
+      files: [XFile(file.path, name: e.name)],
+      sharePositionOrigin: box == null ? null : box.localToGlobal(Offset.zero) & box.size,
+    ));
+  } catch (err) {
+    if (context.mounted) toast(context, 'Could not share: $err');
   }
 }

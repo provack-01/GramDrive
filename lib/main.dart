@@ -1,3 +1,4 @@
+import 'dart:ui' show PlatformDispatcher;
 import 'dart:async';
 import 'dart:convert';
 
@@ -24,10 +25,14 @@ import 'package:country_picker/country_picker.dart';
 import 'dav/dav_server.dart';
 import 'platform/desktop_shell.dart';
 import 'platform/device_conditions.dart';
+import 'platform/app_log.dart';
 import 'platform/notifier.dart';
+import 'telegram/proxy_service.dart';
 import 'ui/auth/onboarding.dart';
 import 'ui/checkup_page.dart';
 import 'ui/duplicates_page.dart';
+import 'ui/storage_page.dart';
+import 'platform/health_scheduler.dart';
 import 'ui/export_page.dart';
 import 'export/export_job.dart';
 import 'ui/restore_test_page.dart';
@@ -42,6 +47,13 @@ import 'telegram/account.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  // Anything that goes wrong without being caught is written to the log.
+  FlutterError.onError = (d) => AppLog.write('${d.exceptionAsString()}\n${d.stack}', level: 'error');
+  PlatformDispatcher.instance.onError = (error, stack) {
+    AppLog.write('$error\n$stack', level: 'error');
+    return true;
+  };
+  AppLog.write('GramDrive started');
   MediaKit.ensureInitialized();
   await Notifier.init();
   runApp(const GramDriveApp());
@@ -85,6 +97,7 @@ class _AccountsPageState extends State<AccountsPage> {
   late final autoBackup = AutoBackup(drive);
   late final phoneBackup = PhoneBackup(drive);
   late final importJob = ImportJob(drive);
+  late final health = HealthScheduler(drive);
   late final service = DriveService(drive);
   late final shellIntegration = DesktopShell(drive);
   bool _dragging = false;
@@ -111,6 +124,7 @@ class _AccountsPageState extends State<AccountsPage> {
         autoBackup.start();
         await phoneBackup.load();
         phoneBackup.start();
+        health.start();
         await service.resume();
       });
     }
@@ -141,6 +155,7 @@ class _AccountsPageState extends State<AccountsPage> {
       for (final account in accounts) {
         await account.start();
       }
+      await ProxyService.applyStored(accounts);
     }();
   }
 
@@ -215,7 +230,8 @@ class _AccountsPageState extends State<AccountsPage> {
                 service: service,
                 autoBackup: autoBackup,
                 phoneBackup: phoneBackup,
-                importJob: importJob),
+                importJob: importJob,
+                accounts: accounts),
           ),
         ),
       ],
@@ -919,6 +935,14 @@ class _DrivePanelState extends State<DrivePanel> {
 
             // ---- Maintenance -----------------------------------------------
             const SectionHeader('Keep it healthy'),
+            ActionTile(
+              icon: Icons.pie_chart_outline,
+              title: 'Storage overview',
+              subtitle: 'What is in your drive, how safe it is, and what could be tidied.',
+              onTap: () => Navigator.of(context).push(
+                MaterialPageRoute<void>(builder: (_) => StoragePage(drive: d)),
+              ),
+            ),
             ActionTile(
               icon: Icons.health_and_safety_outlined,
               title: 'Check my drive',

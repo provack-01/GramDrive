@@ -18,13 +18,16 @@ import '../crypto/crypto_vault.dart';
 import '../telegram/account.dart';
 import '../telegram/td_service.dart';
 import '../import/exif_date.dart';
+import '../platform/app_log.dart';
 import 'auto_file.dart';
 import 'checkup.dart';
 import 'delete_guard.dart';
 import 'drive_state.dart';
+import 'health_check.dart';
 import 'index_codec.dart';
 import 'index_plan.dart';
 import 'jpeg_size.dart';
+import 'offline_store.dart';
 import 'recovery.dart';
 import 'restore_test.dart';
 import 'timeline.dart';
@@ -260,7 +263,34 @@ class _SendWaiter {
 /// N bytes are on disk and [read] returns bytes from them, so a video can
 /// start playing, or a picture open, before the whole file is here. Only the
 /// part that is certainly downloaded is ever read.
-class _PartStream {
+/// Something one part of a file can be read from: a download that is still
+/// arriving, or a copy kept on this device.
+abstract class _PartReader {
+  Future<void> ensure(int bytes);
+  Future<Uint8List> read(int offset, int length);
+}
+
+/// A part kept on this device: always complete.
+class _LocalPart implements _PartReader {
+  _LocalPart(this.file);
+  final File file;
+
+  @override
+  Future<void> ensure(int bytes) async {}
+
+  @override
+  Future<Uint8List> read(int offset, int length) async {
+    final f = await file.open();
+    try {
+      await f.setPosition(offset);
+      return await f.read(length);
+    } finally {
+      await f.close();
+    }
+  }
+}
+
+class _PartStream implements _PartReader {
   _PartStream(this.who, this.chat, this.message);
   final AccountController who;
   final int chat;
@@ -321,6 +351,7 @@ class _PartStream {
   }
 
   /// Waits until at least [bytes] bytes from the start are on disk.
+  @override
   Future<void> ensure(int bytes) async {
     used = DateTime.now();
     await start();
@@ -334,6 +365,7 @@ class _PartStream {
     }
   }
 
+  @override
   Future<Uint8List> read(int offset, int length) async {
     used = DateTime.now();
     final file = await File(_path!).open();
@@ -501,6 +533,10 @@ class DriveController extends ChangeNotifier {
     _thumbDir = Directory(p.join(root.path, 'thumbs'))..createSync(recursive: true);
     _previewDir = Directory(p.join(root.path, 'previews'))
       ..createSync(recursive: true);
+    final offline = OfflineStore(Directory(p.join(root.path, 'offline')));
+    await offline.load();
+    _offline = offline;
+    unawaited(offline.cleanUp({for (final e in state.entries) e.id}));
     final remembered = await _secure.read(key: 'master_key');
     if (remembered != null && state.keyBundle != null) {
       crypto = CryptoVault.fromMasterKey(
@@ -515,7 +551,7 @@ class DriveController extends ChangeNotifier {
     notifyListeners();
     if (isSetUp) {
       status = 'Ready';
-      unawaited(syncIndex());
+      unawaited(syncIndex().then((_) => runOffline()));
       unawaited(purgeOldTrash());
     }
     notifyListeners();
@@ -949,6 +985,8 @@ class DriveController extends ChangeNotifier {
       onActivity?.call(false, '');
       notifyListeners();
       onRunFinished?.call(_runStored, _runFailed, holdReason);
+      // New files in a kept folder are saved on this device too.
+      unawaited(runOffline());
     }
   }
 
@@ -1154,8 +1192,10 @@ class DriveController extends ChangeNotifier {
       item.entryId = entry.id;
       _mark(item, ItemStatus.done, 'Stored in vault and mirror');
     } on TdError catch (e) {
+      AppLog.write('Upload failed: ${e.message}', level: 'error');
       _mark(item, ItemStatus.failed, e.message);
     } catch (e) {
+      AppLog.write('Upload failed: $e', level: 'error');
       _mark(item, ItemStatus.failed, '$e');
     }
   }
@@ -1612,6 +1652,149 @@ class DriveController extends ChangeNotifier {
     }
   }
 
+  // ---- Kept on this device -----------------------------------------------
+
+  OfflineStore? _offline;
+  bool offlineBusy = false;
+  String offlineStatus = '';
+  int offlineFailed = 0;
+  Timer? _offlineTimer;
+
+  /// True when this device holds every part of the file.
+  bool isKeptOffline(DriveEntry e) => _offline?.isComplete(e.id) ?? false;
+
+  /// The file, or its folder, was chosen to be kept (it may still be arriving).
+  bool isChosenOffline(DriveEntry e) => _offline?.isWanted(e) ?? false;
+
+  int get offlineBytes => _offline?.usedBytes ?? 0;
+  int get offlineCount => _offline?.complete.length ?? 0;
+  Set<String> get offlineFolders => {...?_offline?.folders};
+
+  Future<void> keepOffline(Iterable<String> ids) async {
+    final store = _offline;
+    if (store == null) return;
+    store.files.addAll(ids);
+    await store.save();
+    notifyListeners();
+    unawaited(runOffline());
+  }
+
+  Future<void> keepFolderOffline(String folder) async {
+    final store = _offline;
+    if (store == null) return;
+    store.folders.add(cleanPath(folder));
+    await store.save();
+    notifyListeners();
+    unawaited(runOffline());
+  }
+
+  Future<void> removeOffline(Iterable<String> ids) async {
+    await _offline?.remove(ids);
+    notifyListeners();
+  }
+
+  Future<void> removeFolderOffline(String folder) async {
+    final store = _offline;
+    if (store == null) return;
+    final f = cleanPath(folder);
+    store.folders.remove(f);
+    // What was kept only because of the folder goes with it.
+    final drop = [
+      for (final e in state.entries)
+        if (store.isComplete(e.id) &&
+            !store.files.contains(e.id) &&
+            !store.isWanted(e))
+          e.id,
+    ];
+    await store.remove(drop);
+    notifyListeners();
+  }
+
+  Future<void> clearOffline() async {
+    await _offline?.removeAll();
+    notifyListeners();
+  }
+
+  /// Copies the chosen files to this device, one at a time, in the order they
+  /// were chosen. Waits quietly when offline or on mobile data (if Wi-Fi only).
+  Future<void> runOffline() async {
+    final store = _offline;
+    if (store == null || offlineBusy || !isSetUp) return;
+    offlineBusy = true;
+    offlineFailed = 0;
+    notifyListeners();
+    try {
+      final todo = [
+        for (final e in state.entries)
+          if (e.complete &&
+              e.trashedAt == null &&
+              e.supersededAt == null &&
+              store.isWanted(e) &&
+              !store.isComplete(e.id))
+            e,
+      ];
+      var done = 0;
+      for (final e in todo) {
+        final provider = conditionsProvider;
+        if (provider != null) {
+          final c = await provider();
+          if (!c.online || (policy.wifiOnly && c.onMobileData && !c.unmetered)) {
+            offlineStatus = 'Waiting for ${c.online ? 'Wi-Fi' : 'the internet'} to save files on this device';
+            _offlineTimer?.cancel();
+            _offlineTimer = Timer(const Duration(minutes: 2), () => unawaited(runOffline()));
+            return;
+          }
+        }
+        offlineStatus = 'Saving on this device: ${++done} of ${todo.length}';
+        notifyListeners();
+        try {
+          for (var i = 0; i < e.parts; i++) {
+            final target = store.partFile(e.id, i);
+            if (await target.exists() && await target.length() > 0) {
+              continue;
+            }
+            final from = File(await _download(e, i));
+            await target.parent.create(recursive: true);
+            final tmp = File('${target.path}.tmp');
+            await from.copy(tmp.path);
+            if (await target.exists()) await target.delete();
+            await tmp.rename(target.path);
+            // The copy kept here replaces Telegram's temporary one.
+            await _forgetPart(e, i);
+          }
+          await store.markComplete(e);
+        } catch (_) {
+          offlineFailed++;
+        }
+        notifyListeners();
+        await Future<void>.delayed(const Duration(milliseconds: 300));
+      }
+      offlineStatus = offlineFailed > 0
+          ? '$offlineFailed files could not be saved. They are tried again later.'
+          : '';
+      if (offlineFailed > 0) {
+        _offlineTimer?.cancel();
+        _offlineTimer = Timer(const Duration(minutes: 15), () => unawaited(runOffline()));
+      }
+    } finally {
+      offlineBusy = false;
+      notifyListeners();
+    }
+  }
+
+  /// Hides files from the timeline (or brings them back). Nothing is deleted.
+  Future<void> setArchived(Iterable<String> ids, bool value) async {
+    final wanted = ids.toSet();
+    for (final e in state.entries.where((e) => wanted.contains(e.id))) {
+      if (e.archived == value) continue;
+      e.archived = value;
+      e.touch();
+    }
+    await _changed();
+  }
+
+  Iterable<DriveEntry> get archivedMedia => allMedia.where((e) => e.archived);
+
   /// Names of all albums, sorted.
   List<String> get albumList =>
       albumNames(state.entries.where((e) => e.complete), state.albums);
@@ -1673,10 +1856,13 @@ class DriveController extends ChangeNotifier {
   Iterable<DriveEntry> get favorites => liveEntries.where((e) => e.favorite);
 
   /// Pictures and videos, for the timeline.
-  Iterable<DriveEntry> get mediaEntries => liveEntries.where((e) {
+  Iterable<DriveEntry> get allMedia => liveEntries.where((e) {
         final c = categoryOf(e.name);
         return c == 'photos' || c == 'videos';
       });
+
+  /// Pictures and videos shown in the timeline (not archived).
+  Iterable<DriveEntry> get mediaEntries => allMedia.where((e) => !e.archived);
 
   Future<void> renameEntry(String id, String name) async {
     final clean = name.trim().replaceAll(RegExp(r'[\\/]'), '_');
@@ -1756,6 +1942,7 @@ class DriveController extends ChangeNotifier {
       }
       state.entries.remove(e);
       state.deleted[e.id] = DateTime.now().toUtc().toIso8601String();
+      unawaited(_offline?.remove([e.id]) ?? Future<void>.value());
       _thumbLru.remove(e.id);
       _previewLru.remove(e.id);
       for (final f in [
@@ -1838,6 +2025,37 @@ class DriveController extends ChangeNotifier {
 
   /// Reads everything the health check needs. Some of it asks Telegram, so it
   /// takes a few seconds; it never changes anything.
+  /// The automatic check: every copy is still in Telegram, a few files are
+  /// restored and verified, and the usual "Check my drive" list is looked at.
+  Future<HealthReport> runHealthCheck({void Function(String)? progress}) async {
+    progress?.call('Checking that every copy is still in Telegram…');
+    final verify = await verifyBackups();
+    var passed = 0, failed = 0;
+    if (liveEntries.isNotEmpty) {
+      progress?.call('Restoring a few files to prove they open…');
+      final checks = await runRestoreTest(count: 3, onUpdate: (_) {});
+      final summary = summarizeRestore(checks);
+      passed = summary.passed;
+      failed = summary.failed;
+    }
+    final items = evaluateCheckup(await gatherCheckFacts());
+    final report = HealthReport(
+      at: DateTime.now(),
+      attention: items.where((i) => i.needsAttention).length,
+      backupsClean: verify.clean,
+      partsChecked: verify.checked,
+      restorePassed: passed,
+      restoreFailed: failed,
+      files: completeCount,
+    );
+    state.ui['lastAutoCheck'] = report.at.toUtc().toIso8601String();
+    state.ui['lastAutoCheckOk'] = '${report.healthy}';
+    state.ui['lastAutoCheckText'] = '${report.headline}. ${report.detail}';
+    await state.save();
+    notifyListeners();
+    return report;
+  }
+
   Future<CheckFacts> gatherCheckFacts() async {
     final pair = chatsOf('main');
     final withMirror = mirrorReady && pair != null && pair.mirror != 0;
@@ -2970,6 +3188,8 @@ class DriveController extends ChangeNotifier {
   }
 
   Future<String> _download(DriveEntry e, int i) async {
+    final kept = _offline?.readablePart(e, i);
+    if (kept != null) return kept.path;
     final pair = chatsOf(e.channel)!;
     final sources = <(AccountController, int, int)>[
       (vault, pair.vault, e.vaultMsgIds[i]),
@@ -2992,7 +3212,9 @@ class DriveController extends ChangeNotifier {
 
   /// A reader for one part of a file: the vault's copy, or the mirror's if
   /// the vault's cannot be reached.
-  Future<_PartStream> _openPart(DriveEntry e, int i) async {
+  Future<_PartReader> _openPart(DriveEntry e, int i) async {
+    final kept = _offline?.readablePart(e, i);
+    if (kept != null) return _LocalPart(kept);
     final pair = chatsOf(e.channel)!;
     final tries = <(AccountController, int, int)>[
       (vault, pair.vault, e.vaultMsgIds[i]),
@@ -3453,7 +3675,8 @@ class DriveController extends ChangeNotifier {
     if (!_indexDirty) return;
     try {
       await _publishIndex();
-    } catch (_) {
+    } catch (e) {
+      AppLog.write('Index update failed: $e', level: 'error');
       _scheduleIndex(delay: const Duration(minutes: 2));
     }
   }

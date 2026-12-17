@@ -4,6 +4,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../drive/auto_file.dart';
 import '../drive/drive_controller.dart';
+import '../drive/health_check.dart';
 import '../drive/upload_policy.dart';
 import '../platform/desktop_shell.dart';
 import 'sections.dart';
@@ -199,6 +200,27 @@ class UploadRulesSection extends StatelessWidget {
         subtitle: const Text('A short message in your notifications.'),
         value: drive.state.ui['notify'] != 'false',
         onChanged: (v) => drive.setUi('notify', '$v'),
+      ),
+      ListTile(
+        contentPadding: const EdgeInsets.symmetric(horizontal: 4),
+        leading: const Icon(Icons.health_and_safety_outlined),
+        title: const Text('Check my drive by itself'),
+        subtitle: Text(
+          '${drive.state.ui['lastAutoCheckText'] ?? 'Proves every copy is still in Telegram and restores a few files, when nothing is uploading.'}'
+          '${drive.state.ui['lastAutoCheck'] == null ? '' : '\nLast check: ${drive.state.ui['lastAutoCheck']!.substring(0, 10)}'}',
+        ),
+        isThreeLine: drive.state.ui['lastAutoCheck'] != null,
+        trailing: DropdownButton<CheckEvery>(
+          value: checkEveryOf(drive.state.ui['healthEvery']),
+          items: const [
+            DropdownMenuItem(value: CheckEvery.monthly, child: Text('Monthly')),
+            DropdownMenuItem(value: CheckEvery.weekly, child: Text('Weekly')),
+            DropdownMenuItem(value: CheckEvery.off, child: Text('Off')),
+          ],
+          onChanged: (v) {
+            if (v != null) drive.setUi('healthEvery', v.name);
+          },
+        ),
       ),
       if (DesktopShell.supported)
         ListTile(

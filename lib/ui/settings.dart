@@ -13,6 +13,8 @@ import '../drive/phone_backup.dart';
 import 'phone_backup_card.dart';
 import '../import/importer.dart';
 import 'import_page.dart';
+import 'help_card.dart';
+import '../telegram/account.dart';
 import 'sections.dart';
 import 'upload_rules.dart';
 
@@ -24,7 +26,9 @@ class SettingsPage extends StatefulWidget {
     required this.autoBackup,
     this.phoneBackup,
     this.importJob,
+    this.accounts = const [],
   });
+  final List<AccountController> accounts;
   final PhoneBackup? phoneBackup;
   final ImportJob? importJob;
   final DriveController drive;
@@ -71,6 +75,7 @@ class _SettingsPageState extends State<SettingsPage> {
             _driveCard(context),
             _backupCard(context),
             if (widget.importJob != null && !Platform.isAndroid) _importCard(context),
+            HelpCard(accounts: widget.accounts),
           ],
         );
       },

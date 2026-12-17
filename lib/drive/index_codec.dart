@@ -214,6 +214,7 @@ void _mergeEntry(DriveEntry a, DriveEntry b, MergeResult res) {
   final differs = a.name != b.name ||
       a.folder != b.folder ||
       a.favorite != b.favorite ||
+      a.archived != b.archived ||
       a.albums.join('\u0000') != b.albums.join('\u0000') ||
       a.trashedAt != b.trashedAt ||
       a.supersededAt != b.supersededAt;
@@ -222,6 +223,7 @@ void _mergeEntry(DriveEntry a, DriveEntry b, MergeResult res) {
       a.name = b.name;
       a.folder = b.folder;
       a.favorite = b.favorite;
+      a.archived = b.archived;
       a.albums = b.albums.toList();
       a.trashedAt = b.trashedAt;
       a.supersededAt = b.supersededAt;
