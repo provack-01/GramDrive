@@ -2,22 +2,30 @@ import 'package:material_ui/material_ui.dart';
 
 /// A page title that lines up with the content below it.
 class PageHeader extends StatelessWidget {
-  const PageHeader(this.title, {super.key, this.subtitle});
+  const PageHeader(this.title, {super.key, this.subtitle, this.leading, this.trailing});
   final String title;
   final String? subtitle;
+  final Widget? leading;
+  final Widget? trailing;
 
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     return Padding(
       padding: const EdgeInsets.fromLTRB(0, 24, 0, 16),
-      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        Text(title, style: Theme.of(context).textTheme.headlineSmall),
-        if (subtitle != null) ...[
-          const SizedBox(height: 4),
-          Text(subtitle!,
-              style: TextStyle(color: scheme.onSurface.withValues(alpha: 0.7))),
-        ],
+      child: Row(children: [
+        if (leading != null) ...[leading!, const SizedBox(width: 4)],
+        Expanded(
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Text(title, style: Theme.of(context).textTheme.headlineSmall),
+            if (subtitle != null) ...[
+              const SizedBox(height: 4),
+              Text(subtitle!,
+                  style: TextStyle(color: scheme.onSurface.withValues(alpha: 0.7))),
+            ],
+          ]),
+        ),
+        if (trailing != null) trailing!,
       ]),
     );
   }

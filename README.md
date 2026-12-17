@@ -7,7 +7,7 @@
 ![Status](https://img.shields.io/badge/status-early%20beta-orange)
 ![Flutter](https://img.shields.io/badge/Flutter-3.50-02569B?logo=flutter&logoColor=white)
 ![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20Android%20%7C%20macOS-blue)
-![Tests](https://img.shields.io/badge/tests-46%20passing-brightgreen)
+![Tests](https://img.shields.io/badge/tests-104%20passing-brightgreen)
 ![Telemetry](https://img.shields.io/badge/telemetry-none-success)
 
 </div>
@@ -38,7 +38,12 @@ GramDrive is built around that risk:
 | **Two-account mirroring** | Server-side copy to a second account. Add it any time, swap roles, or replace a lost account without re-uploading. |
 | **Works across devices** | Sign in on a new phone or PC and recover your whole drive from Telegram. Changes from different devices merge safely. |
 | **A real drive in This PC** | Mount your files as a drive in Windows Explorer (WinFsp and rclone), with streaming reads and a local cache that is wiped when you unmount. |
-| **Made for photos** | Media wall with zoom, timeline-style browsing, full-screen viewer, video thumbnails, fast previews, and previews that stay encrypted on disk. |
+| **Made for photos** | Media wall with zoom, a **Photos timeline** with date headings and a month scroll bar, **favourites and albums**, a swipe-through gallery viewer whose buttons fade away, video thumbnails, and previews that stay encrypted on disk. |
+| **In-app video player** | Plays videos while they download, remembers where you stopped, speed control, subtitles and audio tracks, picture-in-picture on Android. |
+| **Your upload rules** | Wi-Fi only, only while charging, quiet hours, a gentle pace, and your own daily limit (with a warning above the safe default). Anything waiting carries on by itself. |
+| **Phone backup that checks itself** | Backs up chosen photo albums in the background, files them by year and month, shows what is not backed up yet, and offers *Free up space*, which removes a picture only after Telegram confirms every copy right now. |
+| **Tray and notifications** | On Windows, keeps uploading from the tray icon after the window is closed; notifications tell you when uploads finish or need you. |
+| **Files app on Android** | Your drive appears in the phone's own Files app, so other apps can open, add and share files. |
 | **Organised your way** | Virtual folders (instant rename and move, no re-upload), Trash with 30-day recovery, search, seven view modes. |
 | **Upload that explains itself** | Queue that survives restarts, live progress, speed and time left, pause, retry, drag and drop. |
 | **Automatic backup** | Watch folders (and the camera folder on Android) and back them up on their own. Never deletes anything. |
@@ -131,7 +136,7 @@ lib/
   crypto/      encryption (keys, chunks, index sealing)
   dav/         local WebDAV server and the Windows/macOS drive mount
   ui/          screens: files, upload, settings, sign-in flow, viewer
-test/          46 automated tests (encryption, index merge, recovery, safety)
+test/          104 automated tests (encryption, index merge, recovery, safety)
 ```
 
 Run the tests with `flutter test`.
@@ -141,12 +146,13 @@ Run the tests with `flutter test`.
 - [x] Two-account mirroring, swap and replace, recovery on a new device
 - [x] Encryption, Trash, media wall, viewer, upload progress, drive in This PC
 - [x] Mass-delete guard and duplicate-post protection
-- [ ] File versions and a "check my drive" health screen
-- [ ] App lock (PIN and biometrics), Wi-Fi-only and quiet-hours uploads
-- [ ] Reliable background photo backup with "free up space"
-- [ ] Timeline, favourites and albums, in-app video player
+- [x] File versions, "check my drive" and restore test
+- [x] Upload rules (Wi-Fi, charging, quiet hours, daily limit)
+- [x] Phone backup with a safe "free up space"
+- [x] Timeline, favourites, albums, gallery viewer and in-app video player
+- [x] Tray icon, notifications and the Android Files app
 - [ ] Imports (Google Photos, Telegram chats, links) and offline export
-- [ ] Tray icon, notifications, more languages, Android Files app
+- [ ] More languages, duplicate finder, document text search
 
 ## FAQ
 

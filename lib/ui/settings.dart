@@ -9,7 +9,12 @@ import '../dav/drive_service.dart';
 import '../dav/mount_manager.dart';
 import '../drive/auto_backup.dart';
 import '../drive/drive_controller.dart';
+import '../drive/phone_backup.dart';
+import 'phone_backup_card.dart';
+import '../import/importer.dart';
+import 'import_page.dart';
 import 'sections.dart';
+import 'upload_rules.dart';
 
 class SettingsPage extends StatefulWidget {
   const SettingsPage({
@@ -17,7 +22,11 @@ class SettingsPage extends StatefulWidget {
     required this.drive,
     required this.service,
     required this.autoBackup,
+    this.phoneBackup,
+    this.importJob,
   });
+  final PhoneBackup? phoneBackup;
+  final ImportJob? importJob;
   final DriveController drive;
   final DriveService service;
   final AutoBackup autoBackup;
@@ -56,8 +65,12 @@ class _SettingsPageState extends State<SettingsPage> {
               'Settings',
               subtitle: 'The drive in This PC and folders that back themselves up.',
             ),
+            if (widget.phoneBackup != null && PhoneBackup.supported)
+              PhoneBackupCard(backup: widget.phoneBackup!),
+            UploadRulesSection(drive: drive),
             _driveCard(context),
             _backupCard(context),
+            if (widget.importJob != null && !Platform.isAndroid) _importCard(context),
           ],
         );
       },
@@ -66,7 +79,55 @@ class _SettingsPageState extends State<SettingsPage> {
 
   // ---- Virtual drive ---------------------------------------------------------
 
+  Widget _importCard(BuildContext context) {
+    final job = widget.importJob!;
+    return ListenableBuilder(
+      listenable: job,
+      builder: (context, _) => Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        const SectionHeader('Import'),
+        ActionTile(
+          icon: Icons.move_down_outlined,
+          title: 'Import from Google Photos, OneDrive or a folder',
+          subtitle: job.busy
+              ? 'Importing: ${job.stored} of ${job.total} stored'
+              : 'Keeps real dates, albums and stars. Slow and careful on purpose.',
+          onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(
+            builder: (_) => ImportPage(drive: drive, job: job),
+          )),
+        ),
+      ]),
+    );
+  }
+
+  Widget _filesAppCard(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      const SectionHeader('Files app'),
+      const SizedBox(height: 4),
+      Text(
+        'Shows GramDrive in your phone\'s own Files app. Open, share or add '
+        'files from any app that can pick a file. It works while GramDrive '
+        'is open or recently used; if the Files app says it is closed, open '
+        'GramDrive once.',
+        style: TextStyle(color: scheme.onSurface.withValues(alpha: 0.75), height: 1.4),
+      ),
+      SwitchListTile(
+        contentPadding: const EdgeInsets.symmetric(horizontal: 4),
+        secondary: const Icon(Icons.folder_open),
+        title: const Text('Show GramDrive in the Files app'),
+        subtitle: Text(service.filesAppOn && service.serverRunning
+            ? 'Ready. Look for GramDrive in the Files app side menu.'
+            : service.filesAppOn
+                ? 'Starting…'
+                : 'Off'),
+        value: service.filesAppOn,
+        onChanged: (v) => service.setFilesApp(v),
+      ),
+    ]);
+  }
+
   Widget _driveCard(BuildContext context) {
+    if (Platform.isAndroid) return _filesAppCard(context);
     final scheme = Theme.of(context).colorScheme;
     final m = service.mount;
     final windows = Platform.isWindows;

@@ -1,5 +1,9 @@
+import 'dart:async';
+import 'dart:convert';
+
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/services.dart';
+import 'package:media_kit/media_kit.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'dart:io';
@@ -9,13 +13,23 @@ import 'package:desktop_drop/desktop_drop.dart';
 import 'background/background_uploads.dart';
 import 'crypto/crypto_vault.dart';
 import 'drive/drive_controller.dart';
+import 'drive/drive_state.dart';
 import 'drive/index_codec.dart';
 import 'dav/drive_service.dart';
 import 'drive/auto_backup.dart';
+import 'drive/phone_backup.dart';
+import 'import/importer.dart';
 import 'package:country_picker/country_picker.dart';
 
+import 'dav/dav_server.dart';
+import 'platform/desktop_shell.dart';
+import 'platform/device_conditions.dart';
+import 'platform/notifier.dart';
 import 'ui/auth/onboarding.dart';
+import 'ui/checkup_page.dart';
+import 'ui/restore_test_page.dart';
 import 'ui/browser.dart';
+import 'ui/photos_page.dart';
 import 'ui/sections.dart';
 import 'ui/transfers.dart';
 import 'ui/settings.dart';
@@ -23,7 +37,10 @@ import 'ui/shell.dart';
 import 'ui/theme.dart';
 import 'telegram/account.dart';
 
-void main() {
+Future<void> main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  MediaKit.ensureInitialized();
+  await Notifier.init();
   runApp(const GramDriveApp());
 }
 
@@ -63,7 +80,10 @@ class _AccountsPageState extends State<AccountsPage> {
   ];
   late final drive = DriveController(vault: accounts[0], mirror: accounts[1]);
   late final autoBackup = AutoBackup(drive);
+  late final phoneBackup = PhoneBackup(drive);
+  late final importJob = ImportJob(drive);
   late final service = DriveService(drive);
+  late final shellIntegration = DesktopShell(drive);
   bool _dragging = false;
   bool _onboarding = true;
   bool _driveLoading = false;
@@ -82,8 +102,12 @@ class _AccountsPageState extends State<AccountsPage> {
     if (accounts.any((a) => a.step == AuthStep.ready)) {
       _driveLoading = true;
       drive.load().then((_) async {
+        await drive.loadPolicy();
+        unawaited(shellIntegration.start());
         await autoBackup.load();
         autoBackup.start();
+        await phoneBackup.load();
+        phoneBackup.start();
         await service.resume();
       });
     }
@@ -93,6 +117,9 @@ class _AccountsPageState extends State<AccountsPage> {
   void initState() {
     super.initState();
     BackgroundUploads.init();
+    drive.conditionsProvider = readDeviceConditions;
+    drive.streamTicket = _streamTicket;
+    drive.onRunFinished = _announceRun;
     for (final a in accounts) {
       a.addListener(_loadWhenReady);
     }
@@ -114,16 +141,50 @@ class _AccountsPageState extends State<AccountsPage> {
     }();
   }
 
+  /// Lets the video player read a file through the local server while it
+  /// is still being downloaded from Telegram.
+  Future<StreamTicket?> _streamTicket(DriveEntry e) async {
+    await service.start();
+    final folder = DriveController.cleanPath(e.folder);
+    final segments = [if (folder.isNotEmpty) ...folder.split('/'), e.name];
+    final url = Uri(
+      scheme: 'http',
+      host: '127.0.0.1',
+      port: service.port,
+      pathSegments: segments,
+    ).toString();
+    final login = base64.encode(utf8.encode('${DavServer.user}:${service.token}'));
+    return StreamTicket(url, {'Authorization': 'Basic $login'});
+  }
+
+  void _announceRun(int stored, int failed, String held) {
+    if (drive.state.ui['notify'] == 'false') return;
+    if (failed > 0) {
+      Notifier.show(
+        'Some files did not upload',
+        '$failed failed${stored > 0 ? ', $stored stored' : ''}. Open GramDrive to try again.',
+      );
+    } else if (stored > 0) {
+      Notifier.show(
+        'Upload finished',
+        '$stored file${stored == 1 ? ' is' : 's are'} safe in your drive'
+            '${held.isEmpty ? '.' : '. The rest is waiting: $held'}',
+      );
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final tabs = AppShell(
       drive: drive,
       destinations: const [
-        ShellDestination('Files', Icons.photo_library_outlined, Icons.photo_library),
+        ShellDestination('Photos', Icons.photo_outlined, Icons.photo),
+        ShellDestination('Files', Icons.folder_outlined, Icons.folder),
         ShellDestination('Upload', Icons.cloud_upload_outlined, Icons.cloud_upload),
         ShellDestination('Settings', Icons.tune_outlined, Icons.tune),
       ],
       pages: [
+        PhotosPage(drive: drive),
         DriveBrowser(drive: drive, accounts: accounts),
         ListenableBuilder(
           listenable: Listenable.merge(accounts),
@@ -147,7 +208,11 @@ class _AccountsPageState extends State<AccountsPage> {
           child: ConstrainedBox(
             constraints: const BoxConstraints(maxWidth: 820),
             child: SettingsPage(
-                drive: drive, service: service, autoBackup: autoBackup),
+                drive: drive,
+                service: service,
+                autoBackup: autoBackup,
+                phoneBackup: phoneBackup,
+                importJob: importJob),
           ),
         ),
       ],
@@ -310,7 +375,11 @@ class _DrivePanelState extends State<DrivePanel> {
             child: const Text('Copy'),
           ),
           FilledButton(
-            onPressed: () => Navigator.pop(context),
+            onPressed: () {
+              // Remembered, so "Check my drive" can tell you did it.
+              d.setUi('recoveryKeySaved', 'true');
+              Navigator.pop(context);
+            },
             child: const Text('I have saved it'),
           ),
         ],
@@ -846,6 +915,24 @@ class _DrivePanelState extends State<DrivePanel> {
 
             // ---- Maintenance -----------------------------------------------
             const SectionHeader('Keep it healthy'),
+            ActionTile(
+              icon: Icons.health_and_safety_outlined,
+              title: 'Check my drive',
+              subtitle: 'One screen that says whether your files are safe, with a '
+                  'fix button beside anything that is not.',
+              onTap: () => Navigator.of(context).push(
+                MaterialPageRoute<void>(builder: (_) => CheckupPage(drive: d)),
+              ),
+            ),
+            ActionTile(
+              icon: Icons.restore,
+              title: 'Restore test',
+              subtitle: 'Get a few files back out of Telegram, from both copies, and '
+                  'prove they are exactly what you stored.',
+              onTap: () => Navigator.of(context).push(
+                MaterialPageRoute<void>(builder: (_) => RestoreTestPage(drive: d)),
+              ),
+            ),
             ActionTile(
               icon: Icons.fact_check_outlined,
               title: 'Verify backups',

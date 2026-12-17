@@ -6,7 +6,10 @@ import 'package:material_ui/material_ui.dart';
 
 import '../drive/drive_controller.dart';
 import '../drive/drive_state.dart';
+import 'album_dialogs.dart';
 import 'theme.dart';
+import 'versions_dialog.dart';
+import 'video_page.dart';
 
 String _size(int bytes) {
   const kb = 1024, mb = kb * 1024, gb = mb * 1024;
@@ -29,7 +32,9 @@ Future<void> showMediaViewer(
 }) {
   return Navigator.of(context, rootNavigator: true).push(
     PageRouteBuilder<void>(
-      opaque: true,
+      // Not opaque, so the background can fade while a picture is dragged away.
+      opaque: false,
+      barrierColor: Colors.transparent,
       transitionDuration: reduceMotion(context)
           ? Duration.zero
           : const Duration(milliseconds: 220),
@@ -73,23 +78,78 @@ class _MediaViewerState extends State<MediaViewer> {
   late int _index = widget.initialIndex;
   bool _chrome = true;
   bool _zoomed = false;
+
+  /// A video that is paused keeps its buttons on screen.
+  bool _hold = false;
+  Timer? _hideTimer;
+  DateTime _lastHover = DateTime.fromMillisecondsSinceEpoch(0);
+  double _dragY = 0;
   final _focus = FocusNode();
+
+  /// How long the buttons stay before they fade away by themselves.
+  static const _linger = Duration(seconds: 3);
 
   @override
   void initState() {
     super.initState();
-    // The picture gets the whole screen on a phone.
-    SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
     widget.drive.addListener(_onDrive);
+    _applySystemBars();
+    _scheduleHide();
   }
 
   @override
   void dispose() {
+    _hideTimer?.cancel();
     widget.drive.removeListener(_onDrive);
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
     _pages.dispose();
     _focus.dispose();
     super.dispose();
+  }
+
+  /// Like a gallery: the phone's own bars go away with the buttons.
+  void _applySystemBars() {
+    SystemChrome.setEnabledSystemUIMode(
+      _chrome ? SystemUiMode.edgeToEdge : SystemUiMode.immersiveSticky,
+    );
+  }
+
+  void _scheduleHide() {
+    _hideTimer?.cancel();
+    if (!_chrome || _hold) return;
+    _hideTimer = Timer(_linger, () {
+      if (!mounted || _hold) return;
+      setState(() => _chrome = false);
+      _applySystemBars();
+    });
+  }
+
+  void _showChrome() {
+    if (!_chrome) {
+      setState(() => _chrome = true);
+      _applySystemBars();
+    }
+    _scheduleHide();
+  }
+
+  void _toggleChrome() {
+    setState(() => _chrome = !_chrome);
+    _applySystemBars();
+    _scheduleHide();
+  }
+
+  void _setHold(bool hold) {
+    if (_hold == hold) return;
+    _hold = hold;
+    if (hold) {
+      _hideTimer?.cancel();
+      if (!_chrome && mounted) {
+        setState(() => _chrome = true);
+        _applySystemBars();
+      }
+    } else {
+      _scheduleHide();
+    }
   }
 
   /// A file may be deleted while this is open: keep the position valid.
@@ -127,9 +187,20 @@ class _MediaViewerState extends State<MediaViewer> {
     } else if (key == LogicalKeyboardKey.arrowLeft || key == LogicalKeyboardKey.pageUp) {
       _go(-1);
     } else {
+      _showChrome();
       return KeyEventResult.ignored;
     }
+    _showChrome();
     return KeyEventResult.handled;
+  }
+
+  Future<void> _album(DriveEntry e) async {
+    final name = await pickAlbum(context, widget.drive);
+    if (name == null) return;
+    await widget.drive.addToAlbum([e.id], name);
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+        .showSnackBar(SnackBar(content: Text('Added to "$name"')));
   }
 
   @override
@@ -138,80 +209,141 @@ class _MediaViewerState extends State<MediaViewer> {
     if (list.isEmpty) return const Scaffold(backgroundColor: Colors.black);
     final index = _index.clamp(0, list.length - 1);
     final current = list[index];
+    final fade = (1 - (_dragY.abs() / 360)).clamp(0.0, 1.0);
     return Focus(
       focusNode: _focus,
       autofocus: true,
       onKeyEvent: _key,
       child: Scaffold(
-        backgroundColor: Colors.black,
-        body: Stack(children: [
-          Positioned.fill(
-            child: PageView.builder(
-              controller: _pages,
-              itemCount: list.length,
-              // Pinching must not turn the page.
-              physics: _zoomed ? const NeverScrollableScrollPhysics() : null,
-              onPageChanged: (i) {
-                setState(() {
-                  _index = i;
-                  _zoomed = false;
-                });
-                // Warm the neighbours so the next swipe is instant.
-                final l = widget.entries();
-                for (final n in [i - 1, i + 1]) {
-                  if (n >= 0 && n < l.length) widget.drive.prefetchPreview(l[n]);
-                }
-              },
-              itemBuilder: (context, i) => _ViewerPage(
-                key: ValueKey(list[i].id),
-                drive: widget.drive,
-                entry: list[i],
-                onTap: () => setState(() => _chrome = !_chrome),
-                onZoomChanged: (z) {
-                  if (z != _zoomed && i == _index) setState(() => _zoomed = z);
-                },
-                onPlay: () => widget.onOpenExternally(list[i]),
+        backgroundColor: Colors.black.withValues(alpha: fade),
+        body: MouseRegion(
+          // A mouse that moves brings the buttons back, like a video player.
+          onHover: (_) {
+            final now = DateTime.now();
+            if (now.difference(_lastHover) > const Duration(milliseconds: 300)) {
+              _lastHover = now;
+              _showChrome();
+            }
+          },
+          child: Stack(children: [
+            Positioned.fill(
+              child: GestureDetector(
+                // Drag a picture down (or up) to close it, as in a gallery.
+                onVerticalDragUpdate: _zoomed
+                    ? null
+                    : (d) => setState(() => _dragY += d.delta.dy),
+                onVerticalDragEnd: _zoomed
+                    ? null
+                    : (d) {
+                        final fast = (d.primaryVelocity ?? 0).abs() > 900;
+                        if (_dragY.abs() > 120 || fast) {
+                          Navigator.of(context).maybePop();
+                        } else {
+                          setState(() => _dragY = 0);
+                        }
+                      },
+                child: Transform.translate(
+                  offset: Offset(0, _dragY),
+                  child: PageView.builder(
+                    controller: _pages,
+                    itemCount: list.length,
+                    // Pinching must not turn the page.
+                    physics: _zoomed ? const NeverScrollableScrollPhysics() : null,
+                    onPageChanged: (i) {
+                      setState(() {
+                        _index = i;
+                        _zoomed = false;
+                        _hold = false;
+                      });
+                      _scheduleHide();
+                      // Warm the neighbours so the next swipe is instant.
+                      final l = widget.entries();
+                      for (final n in [i - 1, i + 1]) {
+                        if (n >= 0 && n < l.length) widget.drive.prefetchPreview(l[n]);
+                      }
+                    },
+                    itemBuilder: (context, i) {
+                      final e = list[i];
+                      if (categoryOf(e.name) == 'videos') {
+                        return VideoPage(
+                          key: ValueKey(e.id),
+                          drive: widget.drive,
+                          entry: e,
+                          active: i == _index,
+                          chromeVisible: _chrome,
+                          onTap: _toggleChrome,
+                          onHoldChrome: (h) {
+                            if (i == _index) _setHold(h);
+                          },
+                          onOpenExternally: () => widget.onOpenExternally(e),
+                        );
+                      }
+                      return _ViewerPage(
+                        key: ValueKey(e.id),
+                        drive: widget.drive,
+                        entry: e,
+                        onTap: _toggleChrome,
+                        onZoomChanged: (z) {
+                          if (z != _zoomed && i == _index) {
+                            setState(() => _zoomed = z);
+                            if (z) _hideTimer?.cancel();
+                          }
+                        },
+                      );
+                    },
+                  ),
+                ),
               ),
             ),
-          ),
-          // Arrows for a mouse.
-          if (list.length > 1) ...[
-            if (index > 0)
-              _EdgeButton(
-                alignment: Alignment.centerLeft,
-                icon: Icons.chevron_left,
-                tooltip: 'Previous',
-                visible: _chrome,
-                onPressed: () => _go(-1),
+            // Arrows for a mouse.
+            if (list.length > 1) ...[
+              if (index > 0)
+                _EdgeButton(
+                  alignment: Alignment.centerLeft,
+                  icon: Icons.chevron_left,
+                  tooltip: 'Previous',
+                  visible: _chrome,
+                  onPressed: () => _go(-1),
+                ),
+              if (index < list.length - 1)
+                _EdgeButton(
+                  alignment: Alignment.centerRight,
+                  icon: Icons.chevron_right,
+                  tooltip: 'Next',
+                  visible: _chrome,
+                  onPressed: () => _go(1),
+                ),
+            ],
+            // Top bar.
+            AnimatedPositioned(
+              duration: const Duration(milliseconds: 180),
+              top: _chrome ? 0 : -140,
+              left: 0,
+              right: 0,
+              child: _TopBar(
+                entry: current,
+                position: '${index + 1} of ${list.length}',
+                onClose: () => Navigator.of(context).maybePop(),
               ),
-            if (index < list.length - 1)
-              _EdgeButton(
-                alignment: Alignment.centerRight,
-                icon: Icons.chevron_right,
-                tooltip: 'Next',
-                visible: _chrome,
-                onPressed: () => _go(1),
-              ),
-          ],
-          // Top bar.
-          AnimatedPositioned(
-            duration: const Duration(milliseconds: 180),
-            top: _chrome ? 0 : -120,
-            left: 0,
-            right: 0,
-            child: _TopBar(
-              entry: current,
-              position: '${index + 1} of ${list.length}',
-              onClose: () => Navigator.of(context).maybePop(),
-              onSave: () => widget.onSave(current),
-              onDelete: () => widget.onDelete(current),
-              onInfo: () => _info(current),
-              onOpen: categoryOf(current.name) == 'videos'
-                  ? () => widget.onOpenExternally(current)
-                  : null,
             ),
-          ),
-        ]),
+            // Bottom actions.
+            AnimatedPositioned(
+              duration: const Duration(milliseconds: 180),
+              bottom: _chrome ? 0 : -140,
+              left: 0,
+              right: 0,
+              child: _BottomBar(
+                favorite: current.favorite,
+                onFavorite: () =>
+                    widget.drive.setFavorite([current.id], !current.favorite),
+                onAlbum: () => _album(current),
+                onInfo: () => _info(current),
+                onSave: () => widget.onSave(current),
+                onDelete: () => widget.onDelete(current),
+              ),
+            ),
+          ]),
+        ),
       ),
     );
   }
@@ -223,12 +355,24 @@ class _MediaViewerState extends State<MediaViewer> {
         title: Text(e.name, overflow: TextOverflow.ellipsis),
         content: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
           _row('Size', _size(e.size)),
+          if (e.takenAt != null && e.takenAt!.length >= 10)
+            _row('Taken', e.takenAt!.substring(0, 10)),
           _row('Added', e.uploadedAt.length >= 10 ? e.uploadedAt.substring(0, 10) : e.uploadedAt),
+          if (e.albums.isNotEmpty) _row('Albums', e.albums.join(', ')),
           _row('Folder', e.folder.isEmpty ? 'Top level' : e.folder),
           _row('Protection', e.encrypted ? 'Encrypted' : 'Not encrypted'),
           _row('Copies', e.mirrorMsgIds.isNotEmpty ? 'Vault and mirror' : 'Vault only'),
+          _row('Versions', '${widget.drive.versionsOfEntry(e).length}'),
         ]),
         actions: [
+          if (widget.drive.versionsOfEntry(e).length > 1)
+            TextButton(
+              onPressed: () {
+                Navigator.pop(context);
+                showVersions(this.context, widget.drive, e, onSave: widget.onSave);
+              },
+              child: const Text('See versions'),
+            ),
           FilledButton(onPressed: () => Navigator.pop(context), child: const Text('Close')),
         ],
       ),
@@ -249,15 +393,10 @@ class _TopBar extends StatelessWidget {
     required this.entry,
     required this.position,
     required this.onClose,
-    required this.onSave,
-    required this.onDelete,
-    required this.onInfo,
-    this.onOpen,
   });
   final DriveEntry entry;
   final String position;
-  final VoidCallback onClose, onSave, onDelete, onInfo;
-  final VoidCallback? onOpen;
+  final VoidCallback onClose;
 
   @override
   Widget build(BuildContext context) {
@@ -272,7 +411,7 @@ class _TopBar extends StatelessWidget {
       child: SafeArea(
         bottom: false,
         child: Padding(
-          padding: const EdgeInsets.fromLTRB(4, 4, 8, 16),
+          padding: const EdgeInsets.fromLTRB(4, 4, 12, 20),
           child: Row(children: [
             IconButton(
               tooltip: 'Close',
@@ -291,32 +430,77 @@ class _TopBar extends StatelessWidget {
                     style: const TextStyle(color: Colors.white70, fontSize: 12)),
               ]),
             ),
-            if (onOpen != null)
-              IconButton(
-                tooltip: 'Play',
-                color: Colors.white,
-                icon: const Icon(Icons.play_circle_outline),
-                onPressed: onOpen,
-              ),
-            IconButton(
-              tooltip: 'Details',
-              color: Colors.white,
-              icon: const Icon(Icons.info_outline),
-              onPressed: onInfo,
-            ),
-            IconButton(
-              tooltip: 'Save a copy',
-              color: Colors.white,
-              icon: const Icon(Icons.download_outlined),
-              onPressed: onSave,
-            ),
-            IconButton(
-              tooltip: 'Move to Trash',
-              color: Colors.white,
-              icon: const Icon(Icons.delete_outline),
-              onPressed: onDelete,
-            ),
           ]),
+        ),
+      ),
+    );
+  }
+}
+
+class _BottomBar extends StatelessWidget {
+  const _BottomBar({
+    required this.favorite,
+    required this.onFavorite,
+    required this.onAlbum,
+    required this.onInfo,
+    required this.onSave,
+    required this.onDelete,
+  });
+  final bool favorite;
+  final VoidCallback onFavorite, onAlbum, onInfo, onSave, onDelete;
+
+  Widget _action(IconData icon, String label, VoidCallback onTap, {Color? color}) {
+    return Expanded(
+      child: Tooltip(
+        message: label,
+        child: InkResponse(
+          onTap: onTap,
+          radius: 36,
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(minHeight: 56),
+            child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [
+              Icon(icon, color: color ?? Colors.white),
+              const SizedBox(height: 2),
+              Text(label,
+                  style: TextStyle(color: color ?? Colors.white70, fontSize: 11)),
+            ]),
+          ),
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      decoration: const BoxDecoration(
+        gradient: LinearGradient(
+          begin: Alignment.bottomCenter,
+          end: Alignment.topCenter,
+          colors: [Color(0xCC000000), Color(0x00000000)],
+        ),
+      ),
+      child: SafeArea(
+        top: false,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(8, 24, 8, 4),
+          child: Center(
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 520),
+              child: Row(children: [
+                _action(
+                  favorite ? Icons.star : Icons.star_border,
+                  favorite ? 'Starred' : 'Star',
+                  onFavorite,
+                  color: favorite ? const Color(0xFFFFC107) : null,
+                ),
+                _action(Icons.photo_album_outlined, 'Album', onAlbum),
+                _action(Icons.info_outline, 'Details', onInfo),
+                _action(Icons.download_outlined, 'Save', onSave),
+                _action(Icons.delete_outline, 'Trash', onDelete),
+              ]),
+            ),
+          ),
         ),
       ),
     );
@@ -369,13 +553,11 @@ class _ViewerPage extends StatefulWidget {
     required this.entry,
     required this.onTap,
     required this.onZoomChanged,
-    required this.onPlay,
   });
   final DriveController drive;
   final DriveEntry entry;
   final VoidCallback onTap;
   final ValueChanged<bool> onZoomChanged;
-  final VoidCallback onPlay;
 
   @override
   State<_ViewerPage> createState() => _ViewerPageState();
@@ -386,14 +568,19 @@ class _ViewerPageState extends State<_ViewerPage> {
   Future<Uint8List>? _future;
   Offset _doubleTapAt = Offset.zero;
 
-  bool get _video => categoryOf(widget.entry.name) == 'videos';
+  bool _zoomedHere = false;
 
   @override
   void initState() {
     super.initState();
-    if (!_video) _future = widget.drive.previewBytes(widget.entry);
+    _future = widget.drive.previewBytes(widget.entry);
     _transform.addListener(() {
-      widget.onZoomChanged(_transform.value.getMaxScaleOnAxis() > 1.02);
+      final z = _transform.value.getMaxScaleOnAxis() > 1.02;
+      if (z == _zoomedHere) return;
+      // One finger only moves the picture once it is zoomed in. Until then
+      // it belongs to the page swipe.
+      setState(() => _zoomedHere = z);
+      widget.onZoomChanged(z);
     });
   }
 
@@ -418,22 +605,6 @@ class _ViewerPageState extends State<_ViewerPage> {
   @override
   Widget build(BuildContext context) {
     final thumb = widget.drive.thumbOf(widget.entry);
-    if (_video) {
-      return GestureDetector(
-        onTap: widget.onTap,
-        child: Stack(alignment: Alignment.center, fit: StackFit.expand, children: [
-          if (thumb != null) Image.memory(thumb, fit: BoxFit.contain),
-          Center(
-            child: IconButton.filled(
-              tooltip: 'Play',
-              iconSize: 56,
-              icon: const Icon(Icons.play_arrow),
-              onPressed: widget.onPlay,
-            ),
-          ),
-        ]),
-      );
-    }
     return FutureBuilder<Uint8List>(
       future: _future,
       builder: (context, snap) {
@@ -444,6 +615,7 @@ class _ViewerPageState extends State<_ViewerPage> {
             onDoubleTap: _toggleZoom,
             child: InteractiveViewer(
               transformationController: _transform,
+              panEnabled: _zoomedHere,
               minScale: 1,
               maxScale: 8,
               child: SizedBox.expand(

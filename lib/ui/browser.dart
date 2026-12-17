@@ -16,6 +16,7 @@ import 'theme.dart';
 import '../drive/delete_guard.dart';
 import 'delete_dialog.dart';
 import 'transfers.dart';
+import 'versions_dialog.dart';
 import 'viewer.dart';
 
 enum ViewMode {
@@ -518,6 +519,7 @@ class _DriveBrowserState extends State<DriveBrowser> {
         onRename: () => _rename(e),
         onMove: () => _move({e.id}),
         onDelete: () => _delete({e.id}),
+        onVersions: () => showVersions(context, d, e, onSave: _restore),
       ),
     );
   }
@@ -1044,6 +1046,9 @@ class _DriveBrowserState extends State<DriveBrowser> {
                     none ? null : () => _move(Set.of(selected))),
                 if (one != null) action(Icons.download_outlined, 'Save copy', () => _restore(one)),
                 if (one != null) action(Icons.drive_file_rename_outline, 'Rename', () => _rename(one)),
+                if (one != null && d.versionsOfEntry(one).length > 1)
+                  action(Icons.history, 'Versions',
+                      () => showVersions(context, d, one, onSave: _restore)),
                 action(Icons.delete_outline, 'Move to Trash',
                     none ? null : () => _delete(Set.of(selected))),
               ],
@@ -1689,10 +1694,11 @@ class _FilePreview extends StatelessWidget {
     required this.onRename,
     required this.onMove,
     required this.onDelete,
+    required this.onVersions,
   });
   final DriveController drive;
   final DriveEntry entry;
-  final VoidCallback onRestore, onOpen, onRename, onMove, onDelete;
+  final VoidCallback onRestore, onOpen, onRename, onMove, onDelete, onVersions;
 
   @override
   Widget build(BuildContext context) {
@@ -1715,6 +1721,11 @@ class _FilePreview extends StatelessWidget {
         ]),
       ),
       actions: [
+        if (drive.versionsOfEntry(entry).length > 1)
+          TextButton(
+            onPressed: () => then(onVersions),
+            child: Text('Versions (${drive.versionsOfEntry(entry).length})'),
+          ),
         TextButton(onPressed: () => then(onRename), child: const Text('Rename')),
         TextButton(onPressed: () => then(onMove), child: const Text('Move')),
         TextButton(onPressed: () => then(onDelete), child: const Text('Delete')),

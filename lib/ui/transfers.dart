@@ -204,13 +204,20 @@ class _TransfersSheetState extends State<TransfersSheet> {
                             ? 'All ${all.length} files are stored'
                             : d.running
                                 ? 'Uploading ${done + active} of ${all.length}'
-                                : 'Paused, $done of ${all.length} stored',
+                                : d.holdReason.isNotEmpty
+                                    ? 'Waiting, $done of ${all.length} stored'
+                                    : 'Paused, $done of ${all.length} stored',
                         style: Theme.of(context).textTheme.titleMedium,
                       ),
                     ),
                     Text('${(share * 100).round()}%',
                         style: Theme.of(context).textTheme.titleMedium),
                   ]),
+                  if (d.holdReason.isNotEmpty && !d.running)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 4),
+                      child: Text(d.holdReason, style: Theme.of(context).textTheme.bodySmall),
+                    ),
                   const SizedBox(height: 10),
                   ClipRRect(
                     borderRadius: BorderRadius.circular(6),

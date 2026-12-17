@@ -28,9 +28,16 @@ class DriveEntry {
     this.aspect,
     this.inFlightVault,
     this.inFlightMirror,
-  })  : vaultMsgIds = vaultMsgIds ?? [],
+    String? lineage,
+    this.supersededAt,
+    this.takenAt,
+    this.favorite = false,
+    List<String>? albums,
+  })  : albums = albums ?? [],
+        vaultMsgIds = vaultMsgIds ?? [],
         mirrorMsgIds = mirrorMsgIds ?? [],
-        modifiedAt = modifiedAt ?? uploadedAt;
+        modifiedAt = modifiedAt ?? uploadedAt,
+        lineage = lineage ?? id;
 
   final String id;
   String name;
@@ -66,6 +73,27 @@ class DriveEntry {
   int? inFlightVault;
   int? inFlightMirror;
 
+  /// All versions of one file share a lineage. A file starts as its own.
+  String lineage;
+
+  /// Set when a newer version took over. The file is then an earlier version:
+  /// kept, but not shown in the folder.
+  String? supersededAt;
+
+  /// When the picture or video was made (from the file's own date), used by
+  /// the timeline. Falls back to the upload time.
+  String? takenAt;
+
+  /// Starred by the owner.
+  bool favorite;
+
+  /// Albums this file is in. Albums never move or copy anything: they only
+  /// list files.
+  List<String> albums;
+
+  /// The date the timeline files this under.
+  String get shownAt => takenAt ?? uploadedAt;
+
   void touch() => modifiedAt = DateTime.now().toUtc().toIso8601String();
 
   /// Random per-file salt (base64) the file's key is derived from.
@@ -91,6 +119,11 @@ class DriveEntry {
         'aspect': aspect,
         'inFlightVault': inFlightVault,
         'inFlightMirror': inFlightMirror,
+        'lineage': lineage,
+        'supersededAt': supersededAt,
+        'takenAt': takenAt,
+        'favorite': favorite,
+        'albums': albums,
       };
 
   factory DriveEntry.fromJson(Map<String, dynamic> j) => DriveEntry(
@@ -113,6 +146,11 @@ class DriveEntry {
         aspect: (j['aspect'] as num?)?.toDouble(),
         inFlightVault: j['inFlightVault'] as int?,
         inFlightMirror: j['inFlightMirror'] as int?,
+        lineage: j['lineage'] as String?,
+        supersededAt: j['supersededAt'] as String?,
+        takenAt: j['takenAt'] as String?,
+        favorite: j['favorite'] as bool? ?? false,
+        albums: ((j['albums'] as List?) ?? []).cast<String>().toList(),
       );
 }
 
@@ -141,6 +179,9 @@ class DriveState {
 
   /// Folders created on purpose (they may be empty).
   final Set<String> folders = {};
+
+  /// Albums created on purpose (they may be empty).
+  final Set<String> albums = {};
 
   /// Files deleted on purpose (id -> when), so other devices drop them too.
   final Map<String, String> deleted = {};
@@ -196,6 +237,7 @@ class DriveState {
       state.channels['$k'] = (v as List).cast<int>().toList();
     });
     state.folders.addAll(((j['folders'] as List?) ?? []).cast<String>());
+    state.albums.addAll(((j['albums'] as List?) ?? []).cast<String>());
     (j['deleted'] as Map? ?? {}).forEach((k, v) => state.deleted['$k'] = '$v');
     (j['packs'] as Map? ?? {}).forEach((k, v) {
       state.packs['$k'] = (v as Map).map((a, b) => MapEntry('$a', b as int));
@@ -228,6 +270,7 @@ class DriveState {
     keyBundle = null;
     channels.clear();
     folders.clear();
+    albums.clear();
     deleted.clear();
     packs.clear();
     ledger.clear();
@@ -250,6 +293,7 @@ class DriveState {
         ...channels,
       },
       'folders': folders.toList(),
+      'albums': albums.toList(),
       'deleted': deleted,
       'packs': packs,
       'firstUploadDay': firstUploadDay,
@@ -274,6 +318,7 @@ class DriveState {
       'keyBundle': keyBundle,
       'channels': channels,
       'folders': folders.toList(),
+      'albums': albums.toList(),
       'ui': ui,
       'deleted': deleted,
       'packs': packs,

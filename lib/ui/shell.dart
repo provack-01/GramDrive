@@ -248,7 +248,9 @@ class UploadPill extends StatelessWidget {
                           ? 'Uploading ${active.length} '
                               '${active.length == 1 ? 'file' : 'files'}'
                               ' · ${current.name}'
-                          : '${active.length} waiting · tap to continue',
+                          : drive.holdReason.isNotEmpty
+                              ? '${active.length} waiting · ${drive.holdReason}'
+                              : '${active.length} waiting · tap to continue',
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                     ),

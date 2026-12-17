@@ -58,13 +58,44 @@ class DriveService extends ChangeNotifier {
     final wanted = int.tryParse(drive.state.ui['davPort'] ?? '') ?? 8421;
     final actual = await _server!.start(port: wanted);
     drive.setUi('davPort', '$actual');
+    await writeBridge();
     notifyListeners();
+  }
+
+  /// Whether the drive shows up in the phone's Files app (Android).
+  bool get filesAppOn => drive.state.ui['filesApp'] != 'false';
+
+  Future<void> setFilesApp(bool on) async {
+    drive.setUi('filesApp', '$on');
+    if (on) await start();
+    await writeBridge();
+    notifyListeners();
+  }
+
+  /// Tells the Android Files-app link where the local server is. The file
+  /// lives in the app's private folder, which no other app can read.
+  Future<void> writeBridge() async {
+    if (!Platform.isAndroid) return;
+    try {
+      final dir = await getApplicationSupportDirectory();
+      final file = File(p.join(dir.path, 'gd_bridge.json'));
+      if (!serverRunning || _token == null) {
+        if (await file.exists()) await file.delete();
+        return;
+      }
+      await file.writeAsString(jsonEncode({
+        'port': port,
+        'token': _token,
+        'enabled': filesAppOn,
+      }));
+    } catch (_) {}
   }
 
   Future<void> stop() async {
     if (mount.mounted) await mount.unmount(await _workDir());
     await _server?.stop();
     _server = null;
+    await writeBridge();
     notifyListeners();
   }
 
@@ -94,6 +125,8 @@ class DriveService extends ChangeNotifier {
   /// drive back if it was on when the app last closed.
   Future<void> resume() async {
     await mount.cleanUpStale(await _workDir());
+    // On a phone the server runs by default, so the Files app can reach it.
+    if (Platform.isAndroid && filesAppOn && drive.isSetUp) await start();
     if (drive.state.ui['davAuto'] == 'true' && drive.isSetUp) {
       await start();
       if (MountManager.supported && drive.state.ui['davMounted'] == 'true') {

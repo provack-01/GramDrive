@@ -17,11 +17,16 @@ import 'package:path_provider/path_provider.dart';
 import '../crypto/crypto_vault.dart';
 import '../telegram/account.dart';
 import '../telegram/td_service.dart';
+import 'checkup.dart';
 import 'delete_guard.dart';
 import 'drive_state.dart';
 import 'index_codec.dart';
 import 'jpeg_size.dart';
 import 'recovery.dart';
+import 'restore_test.dart';
+import 'timeline.dart';
+import 'upload_policy.dart';
+import 'versions.dart' as ver;
 
 const _gib = 1024 * 1024 * 1024;
 const _mib = 1024 * 1024;
@@ -171,8 +176,25 @@ class UploadItem {
     required this.size,
     this.encrypt = false,
     this.staged = false,
+    this.takenAt,
+    this.tag,
+    this.separate = false,
   });
   final bool encrypt;
+
+  /// True for files that must never be treated as a newer version of a file
+  /// with the same name (pictures from a phone).
+  final bool separate;
+
+  /// When the picture was made, if known (ISO time). Phone backup sets it.
+  final String? takenAt;
+
+  /// Free text the sender uses to find this item again, for example the
+  /// phone's own id for a photo.
+  final String? tag;
+
+  /// The drive file this item became, once it is stored.
+  String? entryId;
 
   /// A copy made by the virtual drive: removed once it has been uploaded.
   final bool staged;
@@ -334,6 +356,13 @@ class _PartStream {
   }
 }
 
+/// Where a video player can read a file from, while it is still arriving.
+class StreamTicket {
+  const StreamTicket(this.url, this.headers);
+  final String url;
+  final Map<String, String> headers;
+}
+
 /// Sets up the vault and mirror channels, uploads files to the vault with
 /// careful pacing, and has the mirror account copy each one.
 class DriveController extends ChangeNotifier {
@@ -358,6 +387,10 @@ class DriveController extends ChangeNotifier {
   _SendWaiter get _mirrorWaiter =>
       _waiters[mirror.client] ??= _SendWaiter(mirror.client);
   final _random = Random();
+
+  /// Gives the video player an address to stream a file from. Set by the app
+  /// once the local server can run.
+  Future<StreamTicket?> Function(DriveEntry entry)? streamTicket;
 
   /// Called when uploads start or stop, with a short status line. Android
   /// uses it to show a notification that keeps the app alive in the background.
@@ -414,8 +447,27 @@ class DriveController extends ChangeNotifier {
         '${n.day.toString().padLeft(2, '0')}';
   }
 
-  /// How much may go up today. New accounts start slowly and ramp up.
-  int get dailyCap {
+  /// Your own rules for when and how much to upload.
+  UploadPolicy policy = UploadPolicy();
+
+  /// Tells GramDrive what the device is doing (online, Wi-Fi, charging).
+  /// Set by the app; without it nothing is held back.
+  Future<DeviceConditions> Function()? conditionsProvider;
+
+  /// Why uploading is waiting right now, or '' when it is not.
+  String holdReason = '';
+  Timer? _retryTimer;
+
+  /// Called for every item that has been stored (or was already stored).
+  void Function(UploadItem item)? onItemStored;
+
+  /// Called when a run of uploads ends: how many files were stored, how
+  /// many failed, and why it stopped early (if it did).
+  void Function(int stored, int failed, String heldBecause)? onRunFinished;
+  int _runStored = 0, _runFailed = 0;
+
+  /// The limit the app works out by itself: new accounts start slowly.
+  int get autoCap {
     final first = state.firstUploadDay;
     final days = first == null
         ? 0
@@ -424,6 +476,9 @@ class DriveController extends ChangeNotifier {
     if (days < 7) return 15 * _gib;
     return 35 * _gib;
   }
+
+  /// How much may go up today: your own limit if you set one.
+  int get dailyCap => policy.effectiveCap(autoCap);
 
   /// Everything uploaded today by all your devices together.
   int get uploadedToday => state.bytesOn(_today());
@@ -583,11 +638,8 @@ class DriveController extends ChangeNotifier {
   /// the Trash.
   Future<void> stageUpload(String folder, String name, File file, int size) async {
     final f = cleanPath(folder);
-    final old = liveEntries
-        .where((e) => cleanPath(e.folder) == f && e.name == name)
-        .map((e) => e.id)
-        .toList();
-    if (old.isNotEmpty) await trashEntries(old);
+    // An older file of the same name is kept as an earlier version once the
+    // new one has finished uploading.
     for (final waiting in pendingStaged
         .where((i) => cleanPath(i.folder) == f && i.name == name)
         .toList()) {
@@ -694,6 +746,9 @@ class DriveController extends ChangeNotifier {
               'size': i.size,
               'encrypt': i.encrypt,
               'staged': i.staged,
+              'takenAt': i.takenAt,
+              'tag': i.tag,
+              'separate': i.separate,
             },
       ];
       await (await _queueFile()).writeAsString(jsonEncode(pending));
@@ -715,11 +770,85 @@ class DriveController extends ChangeNotifier {
           size: m['size'] as int,
           encrypt: m['encrypt'] as bool? ?? false,
           staged: m['staged'] as bool? ?? false,
+          takenAt: m['takenAt'] as String?,
+          tag: m['tag'] as String?,
+          separate: m['separate'] as bool? ?? false,
         )..detail = 'Waiting. Press Resume to continue.');
       }
     } catch (_) {
       // A damaged queue file is ignored.
     }
+  }
+
+  /// Tells listeners to redraw (used while a slider is being dragged).
+  void refresh() => notifyListeners();
+
+  File? _policyFile;
+  Future<File> _policyPath() async => _policyFile ??=
+      File(p.join((await getApplicationSupportDirectory()).path, 'upload_policy.json'));
+
+  Future<void> loadPolicy() async {
+    try {
+      final f = await _policyPath();
+      if (await f.exists()) {
+        policy = UploadPolicy.fromJson(
+            (jsonDecode(await f.readAsString()) as Map).cast<String, dynamic>());
+      }
+    } catch (_) {
+      // Damaged settings: the safe defaults stay.
+    }
+    notifyListeners();
+  }
+
+  Future<void> savePolicy() async {
+    try {
+      await (await _policyPath()).writeAsString(jsonEncode(policy.toJson()));
+    } catch (_) {}
+    notifyListeners();
+    // A rule that was blocking uploads may no longer apply.
+    if (queue.any((i) => i.status != ItemStatus.done && !i.cancelled)) {
+      unawaited(run());
+    }
+  }
+
+  /// Whether uploading may go on right now, and if not, why. Also covers
+  /// the daily limit, so a waiting queue does not read its files again.
+  Future<PolicyVerdict> _gate() async {
+    final provider = conditionsProvider;
+    if (provider != null) {
+      DeviceConditions c;
+      try {
+        c = await provider();
+      } catch (_) {
+        c = DeviceConditions(now: DateTime.now());
+      }
+      final v = evaluatePolicy(policy, c);
+      if (!v.allowed) return v;
+    } else {
+      final v = evaluatePolicy(policy, DeviceConditions(now: DateTime.now()));
+      if (!v.allowed) return v;
+    }
+    await _refreshFromOtherDevices();
+    if (uploadedToday >= dailyCap) {
+      return const PolicyVerdict.wait(
+          'Daily limit reached. It carries on by itself tomorrow.',
+          Duration(minutes: 15));
+    }
+    return const PolicyVerdict.go();
+  }
+
+  void _holdFor(PolicyVerdict v) {
+    holdReason = v.reason;
+    _retryTimer?.cancel();
+    _retryTimer = Timer(v.retryAfter, () {
+      _retryTimer = null;
+      // Only files that are waiting; failed ones need a deliberate retry.
+      if (queue.any((i) =>
+          !i.cancelled &&
+          (i.status == ItemStatus.queued || i.status == ItemStatus.paused))) {
+        unawaited(run());
+      }
+    });
   }
 
   /// Uploads the queue one file at a time.
@@ -729,8 +858,21 @@ class DriveController extends ChangeNotifier {
       _say('Unlock encryption to continue');
       return;
     }
+    if (!queue.any((i) =>
+        !i.cancelled &&
+        (i.status == ItemStatus.queued ||
+            i.status == ItemStatus.paused ||
+            i.status == ItemStatus.failed))) {
+      if (holdReason.isNotEmpty) {
+        holdReason = '';
+        notifyListeners();
+      }
+      return;
+    }
     running = true;
     _pauseRequested = false;
+    _runStored = 0;
+    _runFailed = 0;
     if (status.startsWith('Unlock')) status = 'Ready';
     onActivity?.call(true, 'Uploading');
     notifyListeners();
@@ -748,16 +890,39 @@ class DriveController extends ChangeNotifier {
               orElse: () => null,
             );
         if (item == null) break;
+        final verdict = await _gate();
+        if (!verdict.allowed) {
+          _holdFor(verdict);
+          for (final w in queue.where((i) => i.status == ItemStatus.queued)) {
+            w.detail = verdict.reason;
+          }
+          onActivity?.call(true, verdict.reason);
+          break;
+        }
+        holdReason = '';
         tried.add(item);
         _current = item;
         await _process(item);
         _current = null;
+        if (item.status == ItemStatus.done) {
+          _runStored++;
+          try {
+            onItemStored?.call(item);
+          } catch (_) {}
+        }
+        if (item.status == ItemStatus.failed && !item.cancelled) _runFailed++;
         if (item.cancelled) queue.remove(item);
         if (item.cancelled || item.status == ItemStatus.done) _dropStaged(item);
         unawaited(_saveQueue());
         notifyListeners();
-        if (item.status == ItemStatus.paused) break;
-        await Future<void>.delayed(Duration(seconds: 5 + _random.nextInt(10)));
+        if (item.status == ItemStatus.paused) {
+          // Stopped by a rule in the middle of a file: try again later.
+          if (holdReason.isNotEmpty) {
+            _holdFor(PolicyVerdict.wait(holdReason, const Duration(minutes: 5)));
+          }
+          break;
+        }
+        await Future<void>.delayed(Duration(seconds: policy.gapSeconds(_random)));
       }
       try {
         await flushThumbPacks();
@@ -770,6 +935,7 @@ class DriveController extends ChangeNotifier {
       running = false;
       onActivity?.call(false, '');
       notifyListeners();
+      onRunFinished?.call(_runStored, _runFailed, holdReason);
     }
   }
 
@@ -801,12 +967,20 @@ class DriveController extends ChangeNotifier {
             orElse: () => null,
           );
       if (entry != null && entry.complete) {
-        if (entry.trashedAt != null) {
+        if (entry.supersededAt != null) {
+          // The same content as an earlier version: bring that one back
+          // instead of storing it again.
+          await restoreVersion(entry.id);
+          item.entryId = entry.id;
+          _mark(item, ItemStatus.done, 'Brought back an earlier version');
+        } else if (entry.trashedAt != null) {
           entry.trashedAt = null; // uploading it again puts it back
           entry.touch();
           await _changed();
+          item.entryId = entry.id;
           _mark(item, ItemStatus.done, 'Put back from the Trash');
         } else {
+          item.entryId = entry.id;
           _mark(item, ItemStatus.done, 'Already stored');
         }
         return;
@@ -826,6 +1000,7 @@ class DriveController extends ChangeNotifier {
         encrypted: encrypt,
         salt: encrypt ? base64.encode(CryptoVault.newFileSalt()) : '',
         channel: categoryOf(item.name),
+        takenAt: item.takenAt ?? await _fileDate(file),
       );
       if (!state.entries.contains(entry)) state.entries.add(entry);
       if (entry.encrypted && crypto == null) {
@@ -849,12 +1024,20 @@ class DriveController extends ChangeNotifier {
         final start = parts == 1 ? 0 : i * partSize;
         final thisPart =
             parts == 1 ? item.size : min(partSize, item.size - start);
-        // Stay inside today's allowance, counting every device.
+        // Stay inside today's allowance, counting every device, and inside
+        // the owner's rules (Wi-Fi, charger, hours).
+        final verdict = await _gate();
+        if (!verdict.allowed) {
+          await state.save();
+          holdReason = verdict.reason;
+          _mark(item, ItemStatus.paused, verdict.reason);
+          return;
+        }
         await _refreshFromOtherDevices();
         if (uploadedToday + thisPart > dailyCap) {
           await state.save();
-          _mark(item, ItemStatus.paused,
-              'Daily limit reached. Press Resume tomorrow.');
+          holdReason = 'Daily limit reached. It carries on by itself tomorrow.';
+          _mark(item, ItemStatus.paused, holdReason);
           return;
         }
         _mark(item, ItemStatus.uploading, 'Part ${i + 1} of $parts');
@@ -939,6 +1122,7 @@ class DriveController extends ChangeNotifier {
       await _mirrorEntry(item, entry);
       entry.complete = true;
       await state.save();
+      if (!item.separate) await _keepAsVersion(entry);
       if (isImageName(item.name) && item.size <= 40 * _mib) {
         try {
           await _makeImages(entry, file);
@@ -954,6 +1138,7 @@ class DriveController extends ChangeNotifier {
       }
       _scheduleIndex();
       item.progress = 1;
+      item.entryId = entry.id;
       _mark(item, ItemStatus.done, 'Stored in vault and mirror');
     } on TdError catch (e) {
       _mark(item, ItemStatus.failed, e.message);
@@ -1295,8 +1480,8 @@ class DriveController extends ChangeNotifier {
   }
 
   /// Files that are stored and not in the Trash.
-  Iterable<DriveEntry> get liveEntries =>
-      state.entries.where((e) => e.complete && e.trashedAt == null);
+  Iterable<DriveEntry> get liveEntries => state.entries
+      .where((e) => e.complete && e.trashedAt == null && e.supersededAt == null);
 
   /// Files in the Trash, newest first.
   List<DriveEntry> get trashed => state.entries
@@ -1372,6 +1557,119 @@ class DriveController extends ChangeNotifier {
     await _changed();
   }
 
+  Future<String?> _fileDate(File f) async {
+    try {
+      return (await f.lastModified()).toUtc().toIso8601String();
+    } catch (_) {
+      return null;
+    }
+  }
+
+  // ---- Favourites and albums -------------------------------------------
+
+  Future<void> setFavorite(Iterable<String> ids, bool value) async {
+    final wanted = ids.toSet();
+    for (final e in state.entries.where((e) => wanted.contains(e.id))) {
+      if (e.favorite == value) continue;
+      e.favorite = value;
+      e.touch();
+    }
+    await _changed();
+  }
+
+  /// Stars a file and puts it in albums, for something that was imported.
+  /// Adds only: it never removes a star or an album.
+  Future<void> applyImportedMeta(
+    String entryId, {
+    bool favorite = false,
+    List<String> albums = const [],
+  }) async {
+    final matches = state.entries.where((e) => e.id == entryId);
+    if (matches.isEmpty) return;
+    final e = matches.first;
+    var changed = false;
+    if (favorite && !e.favorite) {
+      e.favorite = true;
+      changed = true;
+    }
+    final merged = {...e.albums, ...albums}.toList()..sort();
+    if (merged.length != e.albums.length) {
+      e.albums = merged;
+      state.albums.addAll(albums);
+      changed = true;
+    }
+    if (changed) {
+      e.touch();
+      await _changed();
+    }
+  }
+
+  /// Names of all albums, sorted.
+  List<String> get albumList =>
+      albumNames(state.entries.where((e) => e.complete), state.albums);
+
+  Future<void> createAlbum(String name) async {
+    final clean = name.trim();
+    if (clean.isEmpty) return;
+    state.albums.add(clean);
+    await _changed();
+  }
+
+  Future<void> addToAlbum(Iterable<String> ids, String album) async {
+    final wanted = ids.toSet();
+    state.albums.add(album);
+    for (final e in state.entries.where((e) => wanted.contains(e.id))) {
+      if (e.albums.contains(album)) continue;
+      e.albums = [...e.albums, album]..sort();
+      e.touch();
+    }
+    await _changed();
+  }
+
+  Future<void> removeFromAlbum(Iterable<String> ids, String album) async {
+    final wanted = ids.toSet();
+    for (final e in state.entries.where((e) => wanted.contains(e.id))) {
+      if (!e.albums.contains(album)) continue;
+      e.albums = e.albums.where((a) => a != album).toList();
+      e.touch();
+    }
+    await _changed();
+  }
+
+  Future<void> renameAlbum(String from, String to) async {
+    final clean = to.trim();
+    if (clean.isEmpty || clean == from) return;
+    state.albums
+      ..remove(from)
+      ..add(clean);
+    for (final e in state.entries.where((e) => e.albums.contains(from))) {
+      e.albums = [for (final a in e.albums) a == from ? clean : a]..sort();
+      e.touch();
+    }
+    await _changed();
+  }
+
+  /// Removes the album only: the files stay where they are.
+  Future<void> deleteAlbum(String name) async {
+    state.albums.remove(name);
+    for (final e in state.entries.where((e) => e.albums.contains(name))) {
+      e.albums = e.albums.where((a) => a != name).toList();
+      e.touch();
+    }
+    await _changed();
+  }
+
+  Iterable<DriveEntry> inAlbum(String name) =>
+      liveEntries.where((e) => e.albums.contains(name));
+
+  Iterable<DriveEntry> get favorites => liveEntries.where((e) => e.favorite);
+
+  /// Pictures and videos, for the timeline.
+  Iterable<DriveEntry> get mediaEntries => liveEntries.where((e) {
+        final c = categoryOf(e.name);
+        return c == 'photos' || c == 'videos';
+      });
+
   Future<void> renameEntry(String id, String name) async {
     final clean = name.trim().replaceAll(RegExp(r'[\\/]'), '_');
     if (clean.isEmpty) return;
@@ -1398,7 +1696,9 @@ class DriveController extends ChangeNotifier {
         .fold(0, (sum, e) => sum + e.size);
   }
 
-  int get completeCount => state.entries.where((e) => e.complete).length;
+  /// Files you can see (earlier versions are not counted).
+  int get completeCount =>
+      state.entries.where((e) => e.complete && e.supersededAt == null).length;
 
   /// Deletes files from Telegram for good. A large delete throws
   /// [MassDeleteBlocked] unless [confirmedMass] says the person typed the
@@ -1412,6 +1712,15 @@ class DriveController extends ChangeNotifier {
         completeCount,
       );
     }
+    // Deleting a current file takes its earlier versions with it, so none are
+    // left behind. Deleting one earlier version removes only that one.
+    final lineages = state.entries
+        .where((e) => wanted.contains(e.id) && e.supersededAt == null)
+        .map((e) => e.lineage)
+        .toSet();
+    wanted.addAll(state.entries
+        .where((e) => e.supersededAt != null && lineages.contains(e.lineage))
+        .map((e) => e.id));
     for (final e in state.entries.where((e) => wanted.contains(e.id)).toList()) {
       final pair = chatsOf(e.channel);
       if (pair != null) {
@@ -1451,6 +1760,447 @@ class DriveController extends ChangeNotifier {
       }
     }
     await _changed();
+  }
+
+  // ---- Check my drive -------------------------------------------------------
+
+  Future<ChannelFacts> _channelFacts(AccountController who, int chat, String role) async {
+    try {
+      final c = await who.client.send({'@type': 'getChat', 'chat_id': chat});
+      final type = (c['type'] as Map?)?.cast<String, dynamic>() ?? {};
+      if (type['@type'] != 'chatTypeSupergroup') {
+        return ChannelFacts(role: role, isChannel: false);
+      }
+      final sg = await who.client
+          .send({'@type': 'getSupergroup', 'supergroup_id': type['supergroup_id']});
+      final names = ((sg['usernames'] as Map?)?['active_usernames'] as List?) ?? const [];
+      final legacy = '${sg['username'] ?? ''}';
+      final status = (sg['status'] as Map?)?['@type'];
+      return ChannelFacts(
+        role: role,
+        isChannel: type['is_channel'] == true,
+        isPrivate: names.isEmpty && legacy.isEmpty,
+        isOwner: status == 'chatMemberStatusCreator',
+        autoDeleteSeconds: (c['message_auto_delete_time'] as int?) ?? 0,
+        protectedContent: c['has_protected_content'] == true,
+      );
+    } on TdError catch (e) {
+      return ChannelFacts(role: role, found: false, error: e.message);
+    }
+  }
+
+  Future<bool> _mirrorCanReadVault(ChatPair pair) async {
+    try {
+      final me = await mirror.client.send({'@type': 'getMe'});
+      final m = await mirror.client.send({
+        '@type': 'getChatMember',
+        'chat_id': pair.vault,
+        'member_id': {'@type': 'messageSenderUser', 'user_id': me['id']},
+      });
+      final t = (m['status'] as Map?)?['@type'];
+      return t == 'chatMemberStatusMember' ||
+          t == 'chatMemberStatusAdministrator' ||
+          t == 'chatMemberStatusCreator';
+    } on TdError {
+      return false;
+    }
+  }
+
+  Future<bool?> _twoStep(AccountController who) async {
+    try {
+      final r = await who.client.send({'@type': 'getPasswordState'});
+      return r['has_password'] == true;
+    } on TdError {
+      return null;
+    }
+  }
+
+  Future<int?> _deviceCount(AccountController who) async {
+    try {
+      final r = await who.client.send({'@type': 'getActiveSessions'});
+      return (r['sessions'] as List?)?.length;
+    } on TdError {
+      return null;
+    }
+  }
+
+  bool get _hasActiveUploads => running ||
+      queue.any((i) =>
+          !i.cancelled && i.status != ItemStatus.done && i.status != ItemStatus.failed);
+
+  /// Reads everything the health check needs. Some of it asks Telegram, so it
+  /// takes a few seconds; it never changes anything.
+  Future<CheckFacts> gatherCheckFacts() async {
+    final pair = chatsOf('main');
+    final withMirror = mirrorReady && pair != null && pair.mirror != 0;
+    final results = await Future.wait<Object?>([
+      pair == null
+          ? Future.value(const ChannelFacts(role: 'vault', found: false))
+          : _channelFacts(vault, pair.vault, 'vault'),
+      withMirror ? _channelFacts(mirror, pair.mirror, 'mirror') : Future.value(null),
+      withMirror ? _mirrorCanReadVault(pair) : Future.value(true),
+      _twoStep(vault),
+      withMirror ? _twoStep(mirror) : Future.value(null),
+      _deviceCount(vault),
+    ]);
+    final now = DateTime.now().toUtc();
+    final expiring = trashed.where((e) {
+      final t = DateTime.tryParse(e.trashedAt ?? '');
+      return t != null && now.difference(t).inDays >= 25;
+    }).length;
+    final notMirrored = withMirror
+        ? state.entries
+            .where((e) =>
+                e.complete &&
+                (e.mirrorMsgIds.length < e.vaultMsgIds.length ||
+                    e.mirrorMsgIds.contains(0)))
+            .length
+        : 0;
+    final missing = liveEntries
+        .where((e) =>
+            isImageName(e.name) &&
+            e.size <= 40 * _mib &&
+            !_hasThumbOnDisk(e) &&
+            (!e.encrypted || crypto != null))
+        .length;
+    return CheckFacts(
+      vault: results[0] as ChannelFacts,
+      mirror: results[1] as ChannelFacts?,
+      mirrorCanRead: results[2] as bool,
+      unfinished: _hasActiveUploads
+          ? 0
+          : state.entries.where((e) => !e.complete).length,
+      notMirrored: notMirrored,
+      missingPreviews: missing,
+      trashExpiring: expiring,
+      hasEncryption: hasEncryption,
+      encryptionLocked: hasEncryption && crypto == null,
+      recoveryKeySaved: state.ui['recoveryKeySaved'] == 'true',
+      vaultTwoStep: results[3] as bool?,
+      mirrorTwoStep: results[4] as bool?,
+      lastVerify: DateTime.tryParse(state.ui['lastVerify'] ?? ''),
+      lastVerifyClean: state.ui['lastVerifyClean'] != 'false',
+      lastRestoreTest: DateTime.tryParse(state.ui['lastRestoreTest'] ?? ''),
+      lastRestoreClean: state.ui['lastRestoreClean'] != 'false',
+      recoveryKeyTested: state.ui['recoveryKeyTested'] != null,
+      pendingIndexChanges: _indexDirty,
+      signedInDevices: results[5] as int?,
+      now: now,
+    );
+  }
+
+  /// Removes files whose upload never finished, with their stored parts.
+  Future<void> discardUnfinished() async {
+    if (_hasActiveUploads) return;
+    final ids = [for (final e in state.entries) if (!e.complete) e.id];
+    if (ids.isNotEmpty) await deleteEntries(ids, confirmedMass: true);
+  }
+
+  /// Runs the fix behind a button on the health screen. Returns a short
+  /// message to show.
+  Future<String> applyCheckFix(String fixId) async {
+    final parts = fixId.split(':');
+    final kind = parts.first;
+    final role = parts.length > 1 ? parts[1] : '';
+    final pair = chatsOf('main');
+    AccountController? who;
+    int? chat;
+    if (pair != null && role.isNotEmpty) {
+      who = role == 'vault' ? vault : mirror;
+      chat = role == 'vault' ? pair.vault : pair.mirror;
+    }
+    try {
+      switch (kind) {
+        case 'public':
+          final c = await who!.client.send({'@type': 'getChat', 'chat_id': chat});
+          final id = ((c['type'] as Map)['supergroup_id']);
+          await who.client
+              .send({'@type': 'setSupergroupUsername', 'supergroup_id': id, 'username': ''});
+          return 'The $role channel is private again';
+        case 'autodelete':
+          await who!.client.send({
+            '@type': 'setChatMessageAutoDeleteTime',
+            'chat_id': chat,
+            'message_auto_delete_time': 0,
+          });
+          return 'The timer on the $role channel is off';
+        case 'protected':
+          await who!.client.send({
+            '@type': 'toggleChatHasProtectedContent',
+            'chat_id': chat,
+            'has_protected_content': false,
+          });
+          return 'Saving is allowed again in the $role channel';
+        case 'mirror-sync':
+          await syncMirror();
+          return status;
+        case 'verify':
+          final report = await verifyBackups();
+          return report.clean
+              ? 'Every part was found'
+              : 'Some copies are missing. Open "Verify backups" to repair.';
+        case 'previews':
+          await buildThumbnails();
+          return 'Previews are ready';
+        case 'trash-restore':
+          final now = DateTime.now().toUtc();
+          final ids = [
+            for (final e in trashed)
+              if ((DateTime.tryParse(e.trashedAt ?? '') ?? now).isBefore(
+                  now.subtract(const Duration(days: 25))))
+                e.id,
+          ];
+          await restoreFromTrash(ids);
+          return '${ids.length} files are back';
+        case 'recovery-key':
+          setUi('recoveryKeySaved', 'true');
+          return 'Noted. Keep it somewhere safe.';
+        case 'sync':
+          return await syncIndex();
+        case 'unfinished':
+          await discardUnfinished();
+          return 'Leftovers cleared';
+      }
+    } on TdError catch (e) {
+      return 'That did not work: ${e.message}';
+    }
+    return 'Nothing to do';
+  }
+
+  // ---- Restore test ----------------------------------------------------------
+
+  String? get lastRestoreSummary => state.ui['lastRestoreSummary'];
+
+  Future<String> _downloadFrom(DriveEntry e, int i, String source) {
+    final pair = chatsOf(e.channel);
+    if (pair == null) throw TdError(404, 'The channel is not known');
+    if (source == 'vault') {
+      return _downloadMessageFile(vault, pair.vault, e.vaultMsgIds[i], fresh: true);
+    }
+    return _downloadMessageFile(mirror, pair.mirror, e.mirrorMsgIds[i], fresh: true);
+  }
+
+  /// Downloads one copy of one file again and checks it. Small files are
+  /// rebuilt completely and compared with their checksum; big ones have one
+  /// part checked.
+  Future<void> _restoreOne(RestoreCheck c) async {
+    final e = c.entry;
+    final have = c.source == 'vault' ? e.vaultMsgIds : e.mirrorMsgIds;
+    if (have.length < e.parts || have.take(e.parts).contains(0)) {
+      c.result = RestoreResult.missing;
+      c.detail = 'This copy has no record of every part.';
+      return;
+    }
+    if (e.encrypted && crypto == null) {
+      c.result = RestoreResult.skipped;
+      c.detail = 'Unlock encryption to test encrypted files.';
+      return;
+    }
+    final tmp = await getTemporaryDirectory();
+    final out = File(p.join(tmp.path, 'gdrt-${e.id}-${c.source}'));
+    IOSink? sink;
+    try {
+      if (e.size <= fullCheckLimit) {
+        sink = out.openWrite();
+        for (var i = 0; i < e.parts; i++) {
+          final local = File(await _downloadFrom(e, i, c.source));
+          c.bytes += await local.length();
+          if (e.encrypted) {
+            await crypto!.decryptPart(local, sink);
+          } else {
+            await sink.addStream(local.openRead());
+          }
+        }
+        await sink.close();
+        sink = null;
+        final digest = (await sha256.bind(out.openRead()).first).toString();
+        if (digest == e.sha256) {
+          c.result = RestoreResult.ok;
+          c.detail = 'Rebuilt and matches its checksum.';
+        } else {
+          c.result = RestoreResult.mismatch;
+          c.detail = 'The rebuilt file is different from what was stored.';
+        }
+      } else {
+        // Too big to download whole: one random part.
+        final i = Random().nextInt(e.parts);
+        final partLength = e.parts == 1 ? e.size : min(partSize, e.size - i * partSize);
+        final local = File(await _downloadFrom(e, i, c.source));
+        c.bytes += await local.length();
+        int got;
+        if (e.encrypted) {
+          sink = out.openWrite();
+          got = await crypto!.decryptPart(local, sink);
+          await sink.close();
+          sink = null;
+        } else {
+          got = await local.length();
+        }
+        if (got == partLength) {
+          c.result = RestoreResult.okPartial;
+          c.detail = 'Part ${i + 1} of ${e.parts} checked'
+              '${e.encrypted ? ' and decrypted' : ''}.';
+        } else {
+          c.result = RestoreResult.mismatch;
+          c.detail = 'Part ${i + 1} has the wrong size.';
+        }
+      }
+    } on FormatException {
+      c.result = RestoreResult.mismatch;
+      c.detail = 'The data is damaged or was changed.';
+    } on TdError catch (err) {
+      final gone = err.code == 404 ||
+          err.message.toLowerCase().contains('not found') ||
+          err.message.contains('MESSAGE_ID_INVALID');
+      c.result = gone ? RestoreResult.missing : RestoreResult.error;
+      c.detail = gone ? 'The file is no longer in this copy.' : err.message;
+    } on FileSystemException catch (err) {
+      c.result = RestoreResult.error;
+      c.detail = err.message;
+    } finally {
+      await sink?.close();
+      if (await out.exists()) await out.delete();
+    }
+  }
+
+  /// Picks a sample of your files and restores each from the vault and from
+  /// the mirror, checking the result. Changes nothing. [onUpdate] is called as
+  /// each copy finishes. Stop it by making [cancelled] return true.
+  Future<List<RestoreCheck>> runRestoreTest({
+    int count = 5,
+    required void Function(List<RestoreCheck>) onUpdate,
+    bool Function()? cancelled,
+  }) async {
+    final random = Random();
+    final sample = pickSample(
+      liveEntries.toList(),
+      count,
+      random: random,
+      includeEncrypted: crypto != null,
+    );
+    final sources = ['vault', if (mirrorReady) 'mirror'];
+
+    int planned(DriveEntry e) {
+      final per = e.size <= fullCheckLimit ? e.size : min(partSize, e.size);
+      return per * sources.length;
+    }
+
+    // Keep the download within the budget.
+    var total = sample.fold<int>(0, (a, e) => a + planned(e));
+    while (sample.length > 1 && total > restoreTestBudget) {
+      total -= planned(sample.removeLast());
+    }
+
+    final checks = <RestoreCheck>[
+      for (final e in sample)
+        for (final s in sources) RestoreCheck(entry: e, source: s),
+    ];
+    // Say so plainly when encrypted files could not be part of the test.
+    if (hasEncryption && crypto == null) {
+      final locked = state.entries.where((e) => e.complete && e.encrypted).firstOrNull;
+      if (locked != null) {
+        checks.add(RestoreCheck(entry: locked, source: 'vault')
+          ..result = RestoreResult.skipped
+          ..detail = 'Encrypted files were left out because encryption is locked.');
+      }
+    }
+    onUpdate(checks);
+    for (final c in checks) {
+      if (c.done) continue;
+      if (cancelled?.call() == true) {
+        c.result = RestoreResult.skipped;
+        c.detail = 'Stopped.';
+        continue;
+      }
+      await _restoreOne(c);
+      onUpdate(checks);
+      // Gentle on Telegram: a short pause between downloads.
+      await Future<void>.delayed(const Duration(milliseconds: 600));
+    }
+
+    final summary = summarizeRestore(checks);
+    if (summary.passed + summary.failed > 0) {
+      state.ui['lastRestoreTest'] = DateTime.now().toUtc().toIso8601String();
+      state.ui['lastRestoreClean'] = '${summary.clean}';
+      state.ui['lastRestoreSummary'] =
+          '${summary.passed} passed, ${summary.failed} failed';
+      await state.save();
+      notifyListeners();
+    }
+    return checks;
+  }
+
+  /// Does this recovery key really open the encryption? Checks it against the
+  /// stored keys without changing anything.
+  Future<bool> testRecoveryKey(String key) async {
+    final bundle = state.keyBundle;
+    if (bundle == null) return false;
+    try {
+      final vaultKeys = await CryptoVault.unlockWithRecoveryKey(bundle, key);
+      final same =
+          crypto == null || listEquals(vaultKeys.masterKeyBytes, crypto!.masterKeyBytes);
+      if (same) {
+        state.ui['recoveryKeySaved'] = 'true';
+        state.ui['recoveryKeyTested'] = DateTime.now().toUtc().toIso8601String();
+        await state.save();
+        notifyListeners();
+      }
+      return same;
+    } on WrongPassphrase {
+      return false;
+    }
+  }
+
+  Future<bool> testPassphrase(String passphrase) async {
+    final bundle = state.keyBundle;
+    if (bundle == null) return false;
+    try {
+      final vaultKeys = await CryptoVault.unlockWithPassphrase(bundle, passphrase);
+      return crypto == null || listEquals(vaultKeys.masterKeyBytes, crypto!.masterKeyBytes);
+    } on WrongPassphrase {
+      return false;
+    }
+  }
+
+  // ---- File versions ------------------------------------------------------
+
+  /// How many earlier versions of a file are kept.
+  int get maxVersions =>
+      (int.tryParse(state.ui['maxVersions'] ?? '') ?? ver.defaultKeepVersions)
+          .clamp(1, 20);
+
+  /// Every stored version of a file, current one first.
+  List<DriveEntry> versionsOfEntry(DriveEntry e) => ver.versionsOf(state, e);
+
+  /// A finished upload that replaces a file of the same name keeps the old
+  /// one as an earlier version, and trims the oldest beyond the limit.
+  Future<void> _keepAsVersion(DriveEntry fresh) async {
+    final replaced = ver.linkVersion(state, fresh);
+    if (replaced == null) return;
+    await state.save();
+    final drop = ver.versionsToPrune(state, fresh.lineage, maxVersions);
+    if (drop.isNotEmpty) await deleteEntries(drop, confirmedMass: true);
+    _scheduleIndex();
+    notifyListeners();
+  }
+
+  /// Brings an earlier version back as the current file. The version it
+  /// replaces is kept, so this never loses anything.
+  Future<void> restoreVersion(String versionId) async {
+    if (!ver.restoreVersion(state, versionId)) return;
+    final chosen = state.entries.firstWhere((e) => e.id == versionId);
+    final drop = ver.versionsToPrune(state, chosen.lineage, maxVersions);
+    if (drop.isNotEmpty) await deleteEntries(drop, confirmedMass: true);
+    await _changed();
+  }
+
+  /// Deletes one earlier version for good (never the current file).
+  Future<void> deleteVersion(String versionId) async {
+    final match = state.entries.where((e) => e.id == versionId);
+    if (match.isEmpty || match.first.supersededAt == null) {
+      throw TdError(0, 'Only an earlier version can be deleted here');
+    }
+    await deleteEntries([versionId], confirmedMass: true);
   }
 
   // ---- Trash ---------------------------------------------------------------
@@ -1590,7 +2340,58 @@ class DriveController extends ChangeNotifier {
     }
     report.checked = total;
     _say(report.clean ? 'All backups are intact' : 'Some copies are missing');
+    state.ui['lastVerify'] = DateTime.now().toUtc().toIso8601String();
+    state.ui['lastVerifyClean'] = '${report.clean}';
+    await state.save();
     return report;
+  }
+
+  /// Asks Telegram right now whether every part of each file is still in
+  /// the vault, and in the mirror when there is one. Returns the ids of the
+  /// files that are safe. A file that cannot be checked is not safe.
+  Future<Set<String>> confirmSafeCopies(Iterable<DriveEntry> entries) async {
+    final safe = <String>{};
+    final byChannel = <String, List<DriveEntry>>{};
+    for (final e in entries) {
+      if (!e.complete || e.vaultMsgIds.length < e.parts) continue;
+      if (mirrorReady && e.mirrorMsgIds.length < e.parts) continue;
+      (byChannel[e.channel] ??= []).add(e);
+    }
+    for (final MapEntry(key: channel, value: list) in byChannel.entries) {
+      final pair = chatsOf(channel);
+      if (pair == null) continue;
+      final bad = <String>{};
+      for (var from = 0; from < list.length; from += 50) {
+        final slice = list.skip(from).take(50).toList();
+        final ids = <int>[];
+        final owner = <DriveEntry>[];
+        for (final e in slice) {
+          for (var i = 0; i < e.parts; i++) {
+            ids.add(e.vaultMsgIds[i]);
+            owner.add(e);
+          }
+        }
+        final vaultOk = await _messagesExist(vault, pair.vault, ids);
+        for (var k = 0; k < ids.length; k++) {
+          if (!vaultOk[k]) bad.add(owner[k].id);
+        }
+        if (mirrorReady && pair.mirror != 0) {
+          final mids = <int>[
+            for (final e in slice)
+              for (var i = 0; i < e.parts; i++) e.mirrorMsgIds[i],
+          ];
+          final mirrorOk = await _messagesExist(mirror, pair.mirror, mids);
+          for (var k = 0; k < mids.length; k++) {
+            if (!mirrorOk[k]) bad.add(owner[k].id);
+          }
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 400));
+      }
+      for (final e in list) {
+        if (!bad.contains(e.id)) safe.add(e.id);
+      }
+    }
+    return safe;
   }
 
   /// Copies parts that are missing in the mirror again from the vault.
@@ -1888,7 +2689,7 @@ class DriveController extends ChangeNotifier {
     var made = 0;
     try {
       final todo = state.entries.where((e) {
-        if (!e.complete || !isVideoName(e.name) || _hasThumbOnDisk(e)) return false;
+        if (!e.complete || e.supersededAt != null || !isVideoName(e.name) || _hasThumbOnDisk(e)) return false;
         if (e.encrypted && crypto == null) return false;
         if (e.size > maxMegabytes * _mib) {
           skipped++;
@@ -2033,6 +2834,7 @@ class DriveController extends ChangeNotifier {
       final todo = state.entries
           .where((e) =>
               e.complete &&
+              e.supersededAt == null &&
               isImageName(e.name) &&
               e.size <= 40 * _mib &&
               !_hasThumbOnDisk(e) &&
@@ -2084,21 +2886,32 @@ class DriveController extends ChangeNotifier {
   Future<String> _downloadMessageFile(
     AccountController who,
     int chat,
-    int message,
-  ) =>
-      _downloadGate.run(() => _downloadNow(who, chat, message));
+    int message, {
+    bool fresh = false,
+  }) =>
+      _downloadGate.run(() => _downloadNow(who, chat, message, fresh: fresh));
 
   Future<String> _downloadNow(
     AccountController who,
     int chat,
-    int message,
-  ) async {
+    int message, {
+    bool fresh = false,
+  }) async {
     final m = await who.client.send({
       '@type': 'getMessage',
       'chat_id': chat,
       'message_id': message,
     });
     final doc = (m['content'] as Map)['document'] as Map;
+    if (fresh) {
+      // Forget any copy kept on this device, so what is read below really
+      // comes from Telegram.
+      try {
+        await who.client.send({'@type': 'deleteFile', 'file_id': (doc['document'] as Map)['id']});
+      } on TdError {
+        // Nothing was stored locally.
+      }
+    }
     final f = await who.client.send({
       '@type': 'downloadFile',
       'file_id': (doc['document'] as Map)['id'],

@@ -4,6 +4,7 @@ import 'dart:typed_data';
 
 import '../crypto/crypto_vault.dart';
 import 'drive_state.dart';
+import 'versions.dart';
 
 /// The index is encrypted but this device does not have the key yet.
 /// [keyBundle] holds the wrapped keys found in the index, so the passphrase
@@ -122,6 +123,13 @@ MergeResult mergeIndex(DriveState s, Map<String, dynamic> r) {
   }
   if (s.folders.any((f) => !remoteFolders.contains(f))) res.remoteMissing = true;
 
+  // Albums.
+  final remoteAlbums = ((r['albums'] as List?) ?? []).cast<String>().toSet();
+  for (final a in remoteAlbums) {
+    if (s.albums.add(a)) res.changedLocal = true;
+  }
+  if (s.albums.any((a) => !remoteAlbums.contains(a))) res.remoteMissing = true;
+
   // Thumbnail packs.
   final remotePacks = (r['packs'] as Map? ?? {}).cast<String, dynamic>();
   remotePacks.forEach((id, v) {
@@ -180,17 +188,27 @@ MergeResult mergeIndex(DriveState s, Map<String, dynamic> r) {
       if ((theirs?[day.key] as int? ?? 0) < day.value) res.remoteMissing = true;
     }
   }
+  // Two devices may each have uploaded a new version at the same time.
+  if (settleVersions(s)) res.changedLocal = true;
   return res;
 }
 
 void _mergeEntry(DriveEntry a, DriveEntry b, MergeResult res) {
-  final differs =
-      a.name != b.name || a.folder != b.folder || a.trashedAt != b.trashedAt;
+  final differs = a.name != b.name ||
+      a.folder != b.folder ||
+      a.favorite != b.favorite ||
+      a.albums.join('\u0000') != b.albums.join('\u0000') ||
+      a.trashedAt != b.trashedAt ||
+      a.supersededAt != b.supersededAt;
   if (b.modifiedAt.compareTo(a.modifiedAt) > 0) {
     if (differs) {
       a.name = b.name;
       a.folder = b.folder;
+      a.favorite = b.favorite;
+      a.albums = b.albums.toList();
       a.trashedAt = b.trashedAt;
+      a.supersededAt = b.supersededAt;
+      a.lineage = b.lineage;
     }
     a.modifiedAt = b.modifiedAt;
     res.changedLocal = true;
@@ -217,6 +235,10 @@ void _mergeEntry(DriveEntry a, DriveEntry b, MergeResult res) {
     res.changedLocal = true;
   } else if (a.complete && !b.complete) {
     res.remoteMissing = true;
+  }
+  if (a.takenAt == null && b.takenAt != null) {
+    a.takenAt = b.takenAt;
+    res.changedLocal = true;
   }
   if (a.aspect == null && b.aspect != null) {
     a.aspect = b.aspect;

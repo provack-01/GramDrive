@@ -3,13 +3,18 @@
 #
 
 list(APPEND FLUTTER_PLUGIN_LIST
+  battery_plus
+  connectivity_plus
   desktop_drop
   fc_native_video_thumbnail
   flutter_secure_storage_windows
+  media_kit_libs_windows_video
   permission_handler_windows
+  media_kit_video
 )
 
 list(APPEND FLUTTER_FFI_PLUGIN_LIST
+  flutter_local_notifications_windows
   jni
 )
 
