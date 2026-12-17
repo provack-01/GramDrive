@@ -2,6 +2,7 @@ import 'dart:io';
 
 import 'package:material_ui/material_ui.dart';
 
+import '../drive/auto_file.dart';
 import '../drive/drive_controller.dart';
 import '../drive/upload_policy.dart';
 import '../platform/desktop_shell.dart';
@@ -169,6 +170,27 @@ class UploadRulesSection extends StatelessWidget {
               ),
           ]),
         ),
+      const SectionHeader('Filing'),
+      ListTile(
+        contentPadding: const EdgeInsets.symmetric(horizontal: 4),
+        leading: const Icon(Icons.calendar_month_outlined),
+        title: const Text('File new uploads by date'),
+        subtitle: const Text(
+            'Files you add are put into Year / Month folders, using the date '
+            'a picture was taken. For example 2026 / 03 March, inside the '
+            'folder you upload to. Folders you upload whole are left as they are.'),
+        trailing: DropdownButton<AutoFileMode>(
+          value: drive.autoFileMode,
+          items: const [
+            DropdownMenuItem(value: AutoFileMode.off, child: Text('Off')),
+            DropdownMenuItem(value: AutoFileMode.media, child: Text('Pictures and videos')),
+            DropdownMenuItem(value: AutoFileMode.all, child: Text('All files')),
+          ],
+          onChanged: (v) {
+            if (v != null) drive.setUi('autoFile', v.name);
+          },
+        ),
+      ),
       const SectionHeader('Messages and tray'),
       SwitchListTile(
         contentPadding: const EdgeInsets.symmetric(horizontal: 4),

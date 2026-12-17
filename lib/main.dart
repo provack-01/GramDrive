@@ -28,6 +28,8 @@ import 'platform/notifier.dart';
 import 'ui/auth/onboarding.dart';
 import 'ui/checkup_page.dart';
 import 'ui/duplicates_page.dart';
+import 'ui/export_page.dart';
+import 'export/export_job.dart';
 import 'ui/restore_test_page.dart';
 import 'ui/browser.dart';
 import 'ui/photos_page.dart';
@@ -308,6 +310,7 @@ class DrivePanel extends StatefulWidget {
 
 class _DrivePanelState extends State<DrivePanel> {
   bool _loading = false;
+  late final exportJob = ExportJob(widget.drive);
 
   DriveController get d => widget.drive;
 
@@ -934,6 +937,18 @@ class _DrivePanelState extends State<DrivePanel> {
                 MaterialPageRoute<void>(builder: (_) => RestoreTestPage(drive: d)),
               ),
             ),
+            if (!Platform.isAndroid)
+              ActionTile(
+                icon: Icons.save_alt,
+                title: 'Save an offline copy',
+                subtitle: 'Copy everything to a disk of your own, so a copy '
+                    'exists outside Telegram too.',
+                onTap: () => Navigator.of(context).push(
+                  MaterialPageRoute<void>(
+                    builder: (_) => ExportPage(drive: d, job: exportJob),
+                  ),
+                ),
+              ),
             ActionTile(
               icon: Icons.content_copy_outlined,
               title: 'Find duplicates',

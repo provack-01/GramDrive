@@ -17,6 +17,8 @@ import 'package:path_provider/path_provider.dart';
 import '../crypto/crypto_vault.dart';
 import '../telegram/account.dart';
 import '../telegram/td_service.dart';
+import '../import/exif_date.dart';
+import 'auto_file.dart';
 import 'checkup.dart';
 import 'delete_guard.dart';
 import 'drive_state.dart';
@@ -579,21 +581,46 @@ class DriveController extends ChangeNotifier {
 
   // ---- Queue -----------------------------------------------------------
 
+  /// How loose files are filed into Year/Month folders: off, media, all.
+  AutoFileMode get autoFileMode => autoFileModeOf(state.ui['autoFile']);
+
   Future<void> addFiles(List<String> paths, {String into = ''}) async {
     final encrypt = encryptNew;
+    final mode = autoFileMode;
     for (final path in paths) {
       final file = File(path);
+      final name = p.basename(path);
+      final taken = await _pictureDate(file);
+      final c = categoryOf(name);
       queue.add(UploadItem(
         path: path,
-        name: p.basename(path),
-        folder: cleanPath(into),
+        name: name,
+        folder: folderForUpload(
+          mode: mode,
+          isMedia: c == 'photos' || c == 'videos',
+          taken: taken,
+          into: cleanPath(into),
+        ),
         size: await file.length(),
         encrypt: encrypt,
+        takenAt: taken?.toUtc().toIso8601String(),
       ));
     }
     unawaited(_saveQueue());
     notifyListeners();
     unawaited(run());
+  }
+
+  /// The date a file was made: a photo's own date, otherwise the date the
+  /// file was last changed.
+  Future<DateTime?> _pictureDate(File f) async {
+    final exif = await exifTakenAt(f);
+    if (exif != null) return exif;
+    try {
+      return (await f.lastModified()).toUtc();
+    } catch (_) {
+      return null;
+    }
   }
 
   Future<void> addFolder(String dir, {String into = ''}) async {
@@ -1557,13 +1584,8 @@ class DriveController extends ChangeNotifier {
     await _changed();
   }
 
-  Future<String?> _fileDate(File f) async {
-    try {
-      return (await f.lastModified()).toUtc().toIso8601String();
-    } catch (_) {
-      return null;
-    }
-  }
+  Future<String?> _fileDate(File f) async =>
+      (await _pictureDate(f))?.toIso8601String();
 
   // ---- Favourites and albums -------------------------------------------
 
@@ -2528,8 +2550,40 @@ class DriveController extends ChangeNotifier {
     return target.path;
   }
 
+  /// Saves a file to [target] for an offline copy: downloaded, decrypted
+  /// and checked against its checksum. Telegram's temporary copy on this
+  /// device is removed as it goes, so a big export does not fill the disk
+  /// twice.
+  Future<void> exportEntryTo(DriveEntry e, File target) async {
+    if (e.encrypted && crypto == null) {
+      throw TdError(0, 'Unlock encryption first');
+    }
+    await _materialize(e, target, release: true);
+  }
+
+  /// Removes this device's temporary copy of one part from TDLib's storage.
+  Future<void> _forgetPart(DriveEntry e, int i) async {
+    final pair = chatsOf(e.channel);
+    if (pair == null) return;
+    final sources = <(AccountController, int, int)>[
+      (vault, pair.vault, e.vaultMsgIds[i]),
+      if (i < e.mirrorMsgIds.length && e.mirrorMsgIds[i] > 0 && pair.mirror != 0)
+        (mirror, pair.mirror, e.mirrorMsgIds[i]),
+    ];
+    for (final (who, chat, message) in sources) {
+      try {
+        final m = await who.client.send(
+            {'@type': 'getMessage', 'chat_id': chat, 'message_id': message});
+        final doc = ((m['content'] as Map)['document'] as Map)['document'] as Map;
+        await who.client.send({'@type': 'deleteFile', 'file_id': doc['id']});
+      } catch (_) {
+        // Not stored here, or already gone.
+      }
+    }
+  }
+
   /// Downloads, decrypts and checks a file, writing it to [target].
-  Future<void> _materialize(DriveEntry e, File target) async {
+  Future<void> _materialize(DriveEntry e, File target, {bool release = false}) async {
     final sink = target.openWrite();
     try {
       for (var i = 0; i < e.parts; i++) {
@@ -2539,6 +2593,7 @@ class DriveController extends ChangeNotifier {
         } else {
           await sink.addStream(local.openRead());
         }
+        if (release) await _forgetPart(e, i);
       }
     } catch (_) {
       await sink.close();
