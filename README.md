@@ -7,7 +7,7 @@
 ![Status](https://img.shields.io/badge/status-early%20beta-orange)
 ![Flutter](https://img.shields.io/badge/Flutter-3.50-02569B?logo=flutter&logoColor=white)
 ![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20Android%20%7C%20macOS-blue)
-![Tests](https://img.shields.io/badge/tests-104%20passing-brightgreen)
+![Tests](https://img.shields.io/badge/tests-135%20passing-brightgreen)
 ![Telemetry](https://img.shields.io/badge/telemetry-none-success)
 
 </div>
@@ -47,6 +47,7 @@ GramDrive is built around that risk:
 | **Organised your way** | Virtual folders (instant rename and move, no re-upload), Trash with 30-day recovery, search, seven view modes. |
 | **Upload that explains itself** | Queue that survives restarts, live progress, speed and time left, pause, retry, drag and drop. |
 | **Automatic backup** | Watch folders (and the camera folder on Android) and back them up on their own. Never deletes anything. |
+| **Duplicate finder** | Finds files stored more than once (even under different names), keeps the best copy with every star and album, and moves the extras to the Trash. |
 | **Protects against mistakes** | Mass-delete guard, duplicate-post protection, backup verification, large-file splitting that resumes where it stopped. |
 
 ## How it works
@@ -136,7 +137,7 @@ lib/
   crypto/      encryption (keys, chunks, index sealing)
   dav/         local WebDAV server and the Windows/macOS drive mount
   ui/          screens: files, upload, settings, sign-in flow, viewer
-test/          104 automated tests (encryption, index merge, recovery, safety)
+test/          135 automated tests (encryption, index merge, recovery, safety)
 ```
 
 Run the tests with `flutter test`.
@@ -152,7 +153,8 @@ Run the tests with `flutter test`.
 - [x] Timeline, favourites, albums, gallery viewer and in-app video player
 - [x] Tray icon, notifications and the Android Files app
 - [ ] Imports (Google Photos, Telegram chats, links) and offline export
-- [ ] More languages, duplicate finder, document text search
+- [x] Duplicate finder
+- [ ] More languages, document text search
 
 ## FAQ
 

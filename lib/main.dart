@@ -27,6 +27,7 @@ import 'platform/device_conditions.dart';
 import 'platform/notifier.dart';
 import 'ui/auth/onboarding.dart';
 import 'ui/checkup_page.dart';
+import 'ui/duplicates_page.dart';
 import 'ui/restore_test_page.dart';
 import 'ui/browser.dart';
 import 'ui/photos_page.dart';
@@ -931,6 +932,15 @@ class _DrivePanelState extends State<DrivePanel> {
                   'prove they are exactly what you stored.',
               onTap: () => Navigator.of(context).push(
                 MaterialPageRoute<void>(builder: (_) => RestoreTestPage(drive: d)),
+              ),
+            ),
+            ActionTile(
+              icon: Icons.content_copy_outlined,
+              title: 'Find duplicates',
+              subtitle: 'Find files stored more than once, and tidy them up. '
+                  'Extras go to the Trash.',
+              onTap: () => Navigator.of(context).push(
+                MaterialPageRoute<void>(builder: (_) => DuplicatesPage(drive: d)),
               ),
             ),
             ActionTile(
