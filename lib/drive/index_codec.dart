@@ -20,17 +20,30 @@ class DecodedIndex {
   DecodedIndex(this.header, this.index);
   final Map<String, dynamic> header;
   final Map<String, dynamic> index;
+
+  /// A small update that follows the full index, not a whole index.
+  bool get isDelta => header['delta'] == true;
 }
 
 Uint8List _u32(int n) => (ByteData(4)..setUint32(0, n)).buffer.asUint8List();
 
 /// GDIX file: 'GDIX', header length, a small JSON header (with the wrapped
 /// keys when encrypted), then the gzip-compressed index, sealed if encrypted.
-Future<Uint8List> encodeIndexFile(DriveState state, CryptoVault? crypto) async {
-  final body = gzip.encode(utf8.encode(jsonEncode(state.indexJson())));
+///
+/// With [onlyIds] it is a small update: just those files (and the deletions
+/// from [deletedFrom] on) plus the small shared parts.
+Future<Uint8List> encodeIndexFile(
+  DriveState state,
+  CryptoVault? crypto, {
+  Set<String>? onlyIds,
+  int deletedFrom = 0,
+}) async {
+  final body = gzip.encode(utf8.encode(jsonEncode(
+      state.indexJson(onlyIds: onlyIds, deletedFrom: deletedFrom))));
   final sealed = crypto != null;
   final header = utf8.encode(jsonEncode({
     'gdindex': 2,
+    if (onlyIds != null) 'delta': true,
     'encrypted': sealed,
     if (sealed) 'keys': state.keyBundle,
   }));
@@ -74,7 +87,11 @@ class MergeResult {
 /// Combines a remote index into [s]. Files are matched by id: nothing is
 /// ever dropped unless it was deleted on purpose, and for name and folder the
 /// newer change wins.
-MergeResult mergeIndex(DriveState s, Map<String, dynamic> r) {
+///
+/// With [partial] the remote holds only some of the files and deletions (an
+/// update, or the index before its updates), so a file missing there is not
+/// a reason to publish again.
+MergeResult mergeIndex(DriveState s, Map<String, dynamic> r, {bool partial = false}) {
   final res = MergeResult();
 
   // Channels.
@@ -109,7 +126,7 @@ MergeResult mergeIndex(DriveState s, Map<String, dynamic> r) {
       res.changedLocal = true;
     }
   });
-  if (s.deleted.keys.any((id) => !remoteDeleted.containsKey(id))) {
+  if (!partial && s.deleted.keys.any((id) => !remoteDeleted.containsKey(id))) {
     res.remoteMissing = true;
   }
   final before = s.entries.length;
@@ -159,7 +176,7 @@ MergeResult mergeIndex(DriveState s, Map<String, dynamic> r) {
       _mergeEntry(le, re, res);
     }
   }
-  if (s.entries.any((e) => e.complete && !remoteIds.contains(e.id))) {
+  if (!partial && s.entries.any((e) => e.complete && !remoteIds.contains(e.id))) {
     res.remoteMissing = true;
   }
 

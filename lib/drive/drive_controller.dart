@@ -23,6 +23,7 @@ import 'checkup.dart';
 import 'delete_guard.dart';
 import 'drive_state.dart';
 import 'index_codec.dart';
+import 'index_plan.dart';
 import 'jpeg_size.dart';
 import 'recovery.dart';
 import 'restore_test.dart';
@@ -494,27 +495,12 @@ class DriveController extends ChangeNotifier {
 
   Future<void> _load() async {
     if (_loaded) return;
-    final loaded = await DriveState.load();
-    state
-      ..rolesSwapped = loaded.rolesSwapped
-      ..recoveryStep = loaded.recoveryStep
-      ..vaultChatId = loaded.vaultChatId
-      ..mirrorChatId = loaded.mirrorChatId
-      ..mirrorJoined = loaded.mirrorJoined
-      ..firstUploadDay = loaded.firstUploadDay
-      ..indexVaultMsgId = loaded.indexVaultMsgId
-      ..indexMirrorMsgId = loaded.indexMirrorMsgId
-      ..keyBundle = loaded.keyBundle;
-    state
-      ..deviceId = loaded.deviceId.isEmpty ? DriveState.newDeviceId() : loaded.deviceId
-      ..ledger.addAll(loaded.ledger);
-    state.entries.addAll(loaded.entries);
+    state.adoptFrom(await DriveState.load());
     _applyRoles();
     final root = await getApplicationSupportDirectory();
     _thumbDir = Directory(p.join(root.path, 'thumbs'))..createSync(recursive: true);
     _previewDir = Directory(p.join(root.path, 'previews'))
       ..createSync(recursive: true);
-    state.ui.addAll(loaded.ui);
     final remembered = await _secure.read(key: 'master_key');
     if (remembered != null && state.keyBundle != null) {
       crypto = CryptoVault.fromMasterKey(
@@ -3194,24 +3180,99 @@ class DriveController extends ChangeNotifier {
     }
   }
 
-  /// Reads the index pinned in Telegram and merges it into this device's.
-  /// Returns null when there is nothing new to read.
-  Future<MergeResult?> _pullRemoteIndex({bool force = false}) async {
-    final chat = state.vaultChatId;
+  /// The pinned message of a channel: its id and caption.
+  Future<(int, String)?> _pinnedMessage(AccountController who, int? chat) async {
     if (chat == null) return null;
-    final id = await _pinnedId(vault, chat);
-    if (id == null) return null;
-    _remotePinnedId = id;
-    if (!force && id == state.indexVaultMsgId) return null;
+    try {
+      final m = await who.client.send({
+        '@type': 'getChatPinnedMessage',
+        'chat_id': chat,
+      });
+      final id = m['id'] as int?;
+      if (id == null) return null;
+      final caption = (((m['content'] as Map?)?['caption'] as Map?)?['text'] ?? '') as String;
+      return (id, caption);
+    } on TdError catch (e) {
+      // 404: nothing is pinned. Anything else (offline, busy) is not "no index".
+      if (e.code == 404 || e.code == 400) return null;
+      rethrow;
+    }
+  }
+
+  /// The updates listed in the vault's pinned index right now.
+  List<int> _remoteUpdateIds = [];
+
+  /// Reads one index file (the full one or an update) and merges it in.
+  Future<(MergeResult, int)> _readIndexMessage(int chat, int id) async {
     final path = await _downloadMessageFile(vault, chat, id);
-    final decoded = await decodeIndexFile(await File(path).readAsBytes(), crypto);
+    final bytes = await File(path).readAsBytes();
+    final decoded = await decodeIndexFile(bytes, crypto);
     if (state.keyBundle == null && decoded.header['keys'] != null) {
       state.keyBundle = (decoded.header['keys'] as Map).cast<String, dynamic>();
     }
-    final result = mergeIndex(state, decoded.index);
-    if (result.changedLocal) await state.save();
+    return (mergeIndex(state, decoded.index, partial: true), bytes.length);
+  }
+
+  /// Reads the index pinned in Telegram, and the small updates after it, and
+  /// merges them into this device's. Returns null when there is nothing new.
+  Future<MergeResult?> _pullRemoteIndex({bool force = false}) async {
+    final chat = state.vaultChatId;
+    if (chat == null) return null;
+    final pinned = await _pinnedMessage(vault, chat);
+    if (pinned == null) {
+      _remotePinnedId = null;
+      _remoteUpdateIds = [];
+      return null;
+    }
+    final (id, caption) = pinned;
+    _remotePinnedId = id;
+    final updates = parseIndexCaption(caption);
+    _remoteUpdateIds = updates;
+    final snapshotChanged = force || id != state.indexVaultMsgId;
+    final todo = [for (final u in updates) if (!state.appliedDeltas.contains(u)) u];
+    _noteLostUpdates(snapshotChanged, updates);
+    if (!snapshotChanged && todo.isEmpty) return null;
+    final result = MergeResult();
+    state.suppressPending = true;
+    try {
+      if (snapshotChanged) {
+        final (r, size) = await _readIndexMessage(chat, id);
+        result.changedLocal |= r.changedLocal;
+        // A new full index has the older updates folded in.
+        state.snapshotBytes = size;
+        if (id != state.indexVaultMsgId) state.deltaBytes = 0;
+        state.indexVaultMsgId = id;
+      }
+      for (final u in todo) {
+        final (r, size) = await _readIndexMessage(chat, u);
+        result.changedLocal |= r.changedLocal;
+        state.appliedDeltas.add(u);
+        state.deltaBytes += size;
+      }
+      state.appliedDeltas.removeWhere((u) => !updates.contains(u));
+      if (result.changedLocal) await state.save();
+    } finally {
+      state.suppressPending = false;
+    }
+    result.remoteMissing = _hasUnpublished();
     return result;
   }
+
+  /// Updates this device sent that are no longer listed: another device
+  /// replaced the list at the same moment, so a full index is sent to be safe.
+  void _noteLostUpdates(bool snapshotChanged, List<int> listed) {
+    if (state.myDeltas.isEmpty) return;
+    final lost = state.myDeltas.where((u) => !listed.contains(u)).toList();
+    if (lost.isEmpty) return;
+    state.myDeltas.removeAll(lost);
+    state.needFullIndex = true;
+  }
+
+  bool _hasUnpublished() =>
+      state.needFullIndex ||
+      state.metaDirty ||
+      state.pending.isNotEmpty ||
+      state.deleted.length > state.publishedDeleted;
 
   /// Brings this device up to date with Telegram, and publishes anything the
   /// stored index is missing.
@@ -3292,7 +3353,8 @@ class DriveController extends ChangeNotifier {
       _say('Not set up yet');
       throw TdError(0, 'No GramDrive vault found in the Vault account');
     }
-    final pinned = (await _pinnedId(vault, chat))!;
+    final head = (await _pinnedMessage(vault, chat))!;
+    final pinned = head.$1;
     final path = await _downloadMessageFile(vault, chat, pinned);
     final DecodedIndex decoded;
     try {
@@ -3307,10 +3369,23 @@ class DriveController extends ChangeNotifier {
     if (state.keyBundle == null && decoded.header['keys'] != null) {
       state.keyBundle = (decoded.header['keys'] as Map).cast<String, dynamic>();
     }
-    mergeIndex(state, decoded.index);
-    state.indexVaultMsgId = pinned;
-    state.indexMirrorMsgId = await _pinnedId(mirror, state.mirrorChatId);
-    await state.save();
+    state.suppressPending = true;
+    try {
+      mergeIndex(state, decoded.index);
+      state.indexVaultMsgId = pinned;
+      for (final u in parseIndexCaption(head.$2)) {
+        await _readIndexMessage(chat, u);
+        state.appliedDeltas.add(u);
+      }
+      state.indexMirrorMsgId = await _pinnedId(mirror, state.mirrorChatId);
+      // Everything here came from Telegram, so there is nothing to send back.
+      state.needFullIndex = false;
+      state.pending.clear();
+      state.publishedDeleted = state.deleted.length;
+      await state.save();
+    } finally {
+      state.suppressPending = false;
+    }
     _say('Ready');
     unawaited(buildThumbnails());
   }
@@ -3345,6 +3420,7 @@ class DriveController extends ChangeNotifier {
   /// upload after things go quiet, not one per change.
   void _scheduleIndex({Duration delay = const Duration(seconds: 30)}) {
     _dirtySince ??= DateTime.now();
+    state.metaDirty = true;
     // However busy things are, wait at most 3 minutes in total, so other
     // devices see your upload total soon and the daily limit holds.
     final left = const Duration(minutes: 3) - DateTime.now().difference(_dirtySince!);
@@ -3390,16 +3466,138 @@ class DriveController extends ChangeNotifier {
       return;
     } on FormatException {
       // An unreadable index is replaced by this one.
+      state.needFullIndex = true;
     } on TdError {
       // Offline reads should not stop us from publishing.
     }
+    final mirrorMissing = mirrorReady && state.indexMirrorMsgId == null;
+    final kind = choosePublish(
+      needFull: state.needFullIndex,
+      pinnedExists: _remotePinnedId != null,
+      mirrorMissing: mirrorMissing,
+      updatesInChannel: _remoteUpdateIds.length,
+      snapshotBytes: state.snapshotBytes,
+      updateBytes: state.deltaBytes,
+      pendingFiles: state.pending.length,
+      totalFiles: state.entries.length,
+      newDeletions: state.deleted.length > state.publishedDeleted,
+      metaDirty: state.metaDirty,
+    );
+    switch (kind) {
+      case PublishKind.nothing:
+        return;
+      case PublishKind.update:
+        await _publishUpdate();
+      case PublishKind.full:
+        await _publishFull();
+    }
+  }
+
+  /// Sends only what changed since the last update, and adds it to the list
+  /// in the pinned index's caption. A few kilobytes, however big the drive is.
+  Future<void> _publishUpdate() async {
+    final batch = {...state.pending};
+    final deletedFrom = state.publishedDeleted;
+    final deletedNow = state.deleted.length;
+    final wasMetaDirty = state.metaDirty;
+    state.pending.clear();
+    state.metaDirty = false;
+    final tmp = await getTemporaryDirectory();
+    final file = File(p.join(tmp.path, 'gramdrive-update.gdx'));
+    try {
+      final bytes = await encodeIndexFile(state, crypto,
+          onlyIds: batch, deletedFrom: deletedFrom);
+      await file.writeAsBytes(bytes);
+      final withMirror = mirrorReady && state.indexMirrorMsgId != null;
+      final vaultId = await _withFloodWait(
+        null,
+        () => _sendDocument(vault, _vaultWaiter, state.vaultChatId!, file.path, 'gdupdate'),
+      );
+      int? mirrorId;
+      final vaultList = [..._remoteUpdateIds, vaultId];
+      var vaultCaptionSet = false;
+      try {
+        var mirrorList = <int>[];
+        if (withMirror) {
+          mirrorId = await _forward(
+            vaultId,
+            ChatPair(state.vaultChatId!, state.mirrorChatId!),
+          );
+          final head = await _pinnedMessage(mirror, state.mirrorChatId);
+          mirrorList = head == null ? [] : parseIndexCaption(head.$2);
+        }
+        await _setCaption(vault, state.vaultChatId!, _remotePinnedId!, indexCaption(vaultList));
+        vaultCaptionSet = true;
+        if (withMirror) {
+          await _setCaption(mirror, state.mirrorChatId!, state.indexMirrorMsgId!,
+              indexCaption([...mirrorList, mirrorId!]));
+        }
+      } catch (_) {
+        // Do not leave a stray file in the channels, and next time send a
+        // full index, which does not depend on the caption.
+        state.needFullIndex = true;
+        try {
+          if (vaultCaptionSet) {
+            // Readers must not be pointed at a file that is about to go.
+            await _setCaption(vault, state.vaultChatId!, _remotePinnedId!,
+                indexCaption(_remoteUpdateIds));
+          }
+          await vault.client.send({
+            '@type': 'deleteMessages',
+            'chat_id': state.vaultChatId,
+            'message_ids': [vaultId],
+            'revoke': true,
+          });
+          if (mirrorId != null) {
+            await mirror.client.send({
+              '@type': 'deleteMessages',
+              'chat_id': state.mirrorChatId,
+              'message_ids': [mirrorId],
+              'revoke': true,
+            });
+          }
+        } catch (_) {}
+        rethrow;
+      }
+      _remoteUpdateIds = vaultList;
+      state.myDeltas.add(vaultId);
+      state.appliedDeltas.add(vaultId);
+      state.deltaBytes += bytes.length;
+      state.publishedDeleted = deletedNow;
+      await state.save();
+    } catch (_) {
+      // Nothing was lost: it is all still waiting to be sent.
+      state.pending.addAll(batch);
+      state.metaDirty = state.metaDirty || wasMetaDirty;
+      rethrow;
+    } finally {
+      if (await file.exists()) await file.delete();
+    }
+  }
+
+  Future<void> _setCaption(AccountController who, int chat, int message, String text) =>
+      who.client.send({
+        '@type': 'editMessageCaption',
+        'chat_id': chat,
+        'message_id': message,
+        'caption': {'@type': 'formattedText', 'text': text},
+      });
+
+  /// Sends the whole index, pins it, and removes the old one and its updates.
+  Future<void> _publishFull() async {
+    final batch = {...state.pending};
+    final deletedNow = state.deleted.length;
+    final wasMetaDirty = state.metaDirty;
+    final wasNeedFull = state.needFullIndex;
+    state.pending.clear();
+    state.metaDirty = false;
     final tmp = await getTemporaryDirectory();
     final file = File(p.join(tmp.path, 'gramdrive-index.gdx'));
-    await file.writeAsBytes(await encodeIndexFile(state, crypto));
     try {
+      final bytes = await encodeIndexFile(state, crypto);
+      await file.writeAsBytes(bytes);
       final withMirror = mirrorReady;
-      final mirrorBefore =
-          withMirror ? await _pinnedId(mirror, state.mirrorChatId) : null;
+      final mirrorBefore = withMirror ? await _pinnedMessage(mirror, state.mirrorChatId) : null;
       final vaultId = await _withFloodWait(
         null,
         () => _sendDocument(
@@ -3407,7 +3605,7 @@ class DriveController extends ChangeNotifier {
           _vaultWaiter,
           state.vaultChatId!,
           file.path,
-          'gdindex2',
+          indexCaption(const []),
         ),
       );
       await vault.client.send({
@@ -3431,16 +3629,30 @@ class DriveController extends ChangeNotifier {
           'only_for_self': false,
         });
       }
-      // Remove the indexes this one replaces, so the channels stay tidy.
-      final oldVault = {state.indexVaultMsgId, _remotePinnedId}
+      // Remove what this index replaces, so the channels stay tidy: the old
+      // index and the updates that followed it.
+      final oldVault = {state.indexVaultMsgId, _remotePinnedId, ..._remoteUpdateIds}
         ..remove(null)
         ..remove(vaultId);
-      final oldMirror = {state.indexMirrorMsgId, mirrorBefore}
+      final oldMirror = {
+        state.indexMirrorMsgId,
+        mirrorBefore?.$1,
+        ...(mirrorBefore == null ? const <int>[] : parseIndexCaption(mirrorBefore.$2)),
+      }
         ..remove(null)
         ..remove(mirrorId);
       state.indexVaultMsgId = vaultId;
       if (withMirror) state.indexMirrorMsgId = mirrorId;
       _remotePinnedId = vaultId;
+      _remoteUpdateIds = [];
+      state.deltaVault = [];
+      state.deltaMirror = [];
+      state.myDeltas.clear();
+      state.appliedDeltas.clear();
+      state.deltaBytes = 0;
+      state.snapshotBytes = bytes.length;
+      state.publishedDeleted = deletedNow;
+      state.needFullIndex = false;
       await state.save();
       if (oldVault.isNotEmpty) {
         await vault.client.send({
@@ -3458,6 +3670,11 @@ class DriveController extends ChangeNotifier {
           'revoke': true,
         });
       }
+    } catch (_) {
+      state.pending.addAll(batch);
+      state.metaDirty = state.metaDirty || wasMetaDirty;
+      state.needFullIndex = wasNeedFull || state.needFullIndex;
+      rethrow;
     } finally {
       if (await file.exists()) await file.delete();
     }
@@ -3484,6 +3701,7 @@ class DriveController extends ChangeNotifier {
   /// slot so a new account can sign in, then call [rebuildMirror].
   Future<void> startReplaceMirror() async {
     state.recoveryStep = 'newMirror';
+    state.needFullIndex = true;
     state.mirrorJoined = false;
     await state.save();
     _say('Sign in the new mirror account, then press Rebuild mirror');
@@ -3498,6 +3716,7 @@ class DriveController extends ChangeNotifier {
       throw TdError(0, 'There is no mirror to promote');
     }
     final result = promoteMirrorState(state);
+    state.needFullIndex = true;
     state.recoveryStep = 'newMirror';
     await state.save();
     final oldVault = vault;
@@ -3543,6 +3762,7 @@ class DriveController extends ChangeNotifier {
           '${missing.length} files are not in the mirror yet. Use "Sync mirror" first.');
     }
     swapRolesState(state);
+    state.needFullIndex = true;
     final old = vault;
     vault = mirror;
     mirror = old;
@@ -3594,6 +3814,7 @@ class DriveController extends ChangeNotifier {
     }
     if (hasEncryption && crypto == null) return 'Unlock encryption first';
     rebuilding = true;
+    state.needFullIndex = true;
     state.recoveryStep = 'rebuilding';
     await state.save();
     notifyListeners();

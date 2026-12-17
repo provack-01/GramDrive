@@ -5,6 +5,8 @@ import 'dart:math';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
+import 'entry_store.dart';
+
 /// One file in the drive. Large files are stored as several parts, each part
 /// being one Telegram message.
 class DriveEntry {
@@ -214,14 +216,66 @@ class DriveState {
   }
   final List<DriveEntry> entries = [];
 
-  static Future<File> _file() async {
-    final dir = await getApplicationSupportDirectory();
-    return File(p.join(dir.path, 'drive_state.json'));
+  // ---- What has reached Telegram ----------------------------------------------
+
+  /// Files changed on this device since the last index update, by id. Only
+  /// these go into the next small update.
+  final Set<String> pending = {};
+
+  /// How many of the deletion records have been published.
+  int publishedDeleted = 0;
+
+  /// True when the next update must be a full index (first time, after a
+  /// change of accounts, or when something looks out of step).
+  bool needFullIndex = true;
+
+  /// The small updates that follow the pinned index, as message ids in the
+  /// vault and mirror channels (same order).
+  List<int> deltaVault = [];
+  List<int> deltaMirror = [];
+
+  /// Updates already merged into this device, and those this device sent.
+  final Set<int> appliedDeltas = {};
+  final Set<int> myDeltas = {};
+
+  /// Sizes of the pinned index and of the updates after it (bytes), to know
+  /// when to fold them into a new full index.
+  int snapshotBytes = 0;
+  int deltaBytes = 0;
+
+  /// Folders, albums or settings changed and the index has not been updated
+  /// since.
+  bool metaDirty = false;
+
+  /// Set while changes learned from Telegram are being saved: they are not
+  /// sent back out again.
+  bool suppressPending = false;
+
+  // ---- Saving ------------------------------------------------------------------
+
+  Directory? _dir;
+  EntryStore? _store;
+  final Map<String, int> _fp = {};
+  bool _migrate = false;
+  Future<void> _lock = Future<void>.value();
+
+  /// Where the saved drive lives. Tests point this at a temporary folder.
+  static Directory? overrideDir;
+
+  static Future<Directory> _folder() async =>
+      overrideDir ?? await getApplicationSupportDirectory();
+
+  Future<EntryStore> _entryStore() async {
+    _dir ??= await _folder();
+    return _store ??= EntryStore(_dir!);
   }
+
+  static Future<File> _metaFile() async =>
+      File(p.join((await _folder()).path, 'drive_state.json'));
 
   static Future<DriveState> load() async {
     final state = DriveState();
-    final file = await _file();
+    final file = await _metaFile();
     if (!await file.exists()) return state;
     final j = jsonDecode(await file.readAsString()) as Map<String, dynamic>;
     state.vaultChatId = j['vaultChatId'] as int?;
@@ -251,10 +305,94 @@ class DriveState {
     (j['bytesByDay'] as Map? ?? {}).forEach((day, bytes) {
       state.ledger.putIfAbsent(state.deviceId, () => {})['$day'] = bytes as int;
     });
-    for (final e in (j['entries'] as List? ?? [])) {
-      state.entries.add(DriveEntry.fromJson(e as Map<String, dynamic>));
+    // Index bookkeeping. Files saved by an older version have none: the
+    // first update after upgrading is then a full one.
+    final hasBookkeeping = j.containsKey('pending');
+    state.needFullIndex = !hasBookkeeping || (j['needFullIndex'] as bool? ?? true);
+    state.pending.addAll(((j['pending'] as List?) ?? []).cast<String>());
+    state.publishedDeleted = (j['publishedDeleted'] as num?)?.toInt() ?? 0;
+    state.deltaVault = ((j['deltaVault'] as List?) ?? []).cast<int>().toList();
+    state.deltaMirror = ((j['deltaMirror'] as List?) ?? []).cast<int>().toList();
+    state.appliedDeltas.addAll(((j['appliedDeltas'] as List?) ?? []).cast<int>());
+    state.myDeltas.addAll(((j['myDeltas'] as List?) ?? []).cast<int>());
+    state.snapshotBytes = (j['snapshotBytes'] as num?)?.toInt() ?? 0;
+    state.deltaBytes = (j['deltaBytes'] as num?)?.toInt() ?? 0;
+    state.metaDirty = j['metaDirty'] as bool? ?? false;
+
+    final store = await state._entryStore();
+    if (store.hasSnapshot) {
+      state.entries.addAll(await store.load());
+    } else {
+      // The older format kept the files inside this one file.
+      for (final e in (j['entries'] as List? ?? [])) {
+        state.entries.add(DriveEntry.fromJson(e as Map<String, dynamic>));
+      }
+      state._migrate = true;
+    }
+    for (final e in state.entries) {
+      state._fp[e.id] = entryFingerprint(e);
     }
     return state;
+  }
+
+  /// Takes over everything [o] loaded from disk.
+  void adoptFrom(DriveState o) {
+    vaultChatId = o.vaultChatId;
+    mirrorChatId = o.mirrorChatId;
+    mirrorJoined = o.mirrorJoined;
+    firstUploadDay = o.firstUploadDay;
+    indexVaultMsgId = o.indexVaultMsgId;
+    indexMirrorMsgId = o.indexMirrorMsgId;
+    rolesSwapped = o.rolesSwapped;
+    recoveryStep = o.recoveryStep;
+    keyBundle = o.keyBundle;
+    deviceId = o.deviceId.isEmpty ? newDeviceId() : o.deviceId;
+    channels
+      ..clear()
+      ..addAll(o.channels);
+    folders
+      ..clear()
+      ..addAll(o.folders);
+    albums
+      ..clear()
+      ..addAll(o.albums);
+    deleted
+      ..clear()
+      ..addAll(o.deleted);
+    packs
+      ..clear()
+      ..addAll(o.packs);
+    ui
+      ..clear()
+      ..addAll(o.ui);
+    ledger
+      ..clear()
+      ..addAll(o.ledger);
+    entries
+      ..clear()
+      ..addAll(o.entries);
+    pending
+      ..clear()
+      ..addAll(o.pending);
+    publishedDeleted = o.publishedDeleted;
+    needFullIndex = o.needFullIndex;
+    deltaVault = o.deltaVault.toList();
+    deltaMirror = o.deltaMirror.toList();
+    appliedDeltas
+      ..clear()
+      ..addAll(o.appliedDeltas);
+    myDeltas
+      ..clear()
+      ..addAll(o.myDeltas);
+    snapshotBytes = o.snapshotBytes;
+    deltaBytes = o.deltaBytes;
+    metaDirty = o.metaDirty;
+    _fp
+      ..clear()
+      ..addAll(o._fp);
+    _migrate = o._migrate;
+    _store = o._store;
+    _dir = o._dir;
   }
 
   /// Forgets everything about the drive on this device (not in Telegram).
@@ -275,16 +413,35 @@ class DriveState {
     packs.clear();
     ledger.clear();
     entries.clear();
+    pending.clear();
+    publishedDeleted = 0;
+    needFullIndex = true;
+    deltaVault = [];
+    deltaMirror = [];
+    appliedDeltas.clear();
+    myDeltas.clear();
+    snapshotBytes = 0;
+    deltaBytes = 0;
+    metaDirty = false;
+    _fp.clear();
+    _migrate = false;
+    final store = _store;
+    if (store != null) _lock = _lock.then((_) => store.deleteAll());
   }
 
-  /// What gets stored in Telegram, so any device can rebuild the drive.
-  Map<String, dynamic> indexJson() {
+  /// What gets stored in Telegram, so any device can rebuild the drive. With
+  /// [onlyIds] it holds just those files, and only the deletions from
+  /// [deletedFrom] on: a small update instead of the whole index.
+  Map<String, dynamic> indexJson({Set<String>? onlyIds, int deletedFrom = 0}) {
     final recent = <String, Map<String, int>>{};
     ledger.forEach((device, days) {
       final keys = days.keys.toList()..sort();
       final last = keys.length > 8 ? keys.sublist(keys.length - 8) : keys;
       recent[device] = {for (final d in last) d: days[d]!};
     });
+    final gone = deletedFrom <= 0
+        ? deleted
+        : Map.fromEntries(deleted.entries.skip(deletedFrom));
     return {
       'gramdrive': 2,
       'chats': {
@@ -294,16 +451,70 @@ class DriveState {
       },
       'folders': folders.toList(),
       'albums': albums.toList(),
-      'deleted': deleted,
+      'deleted': gone,
       'packs': packs,
       'firstUploadDay': firstUploadDay,
       'ledger': recent,
-      'entries': [for (final e in entries.where((e) => e.complete)) e.toJson()],
+      'entries': [
+        for (final e in entries)
+          if (e.complete && (onlyIds == null || onlyIds.contains(e.id))) e.toJson(),
+      ],
     };
   }
 
-  Future<void> save() async {
-    final file = await _file();
+  /// Writes the drive to disk. Only what changed since the last save is
+  /// added to the journal, so this stays quick however many files there are.
+  /// Saves never overlap.
+  Future<void> save() {
+    final next = _lock.catchError((_) {}).then((_) => _saveNow());
+    _lock = next;
+    return next;
+  }
+
+  Future<void> _saveNow() async {
+    final store = await _entryStore();
+    final changed = <DriveEntry>[];
+    for (final e in entries) {
+      final fp = entryFingerprint(e);
+      if (_fp[e.id] != fp) {
+        changed.add(e);
+        _fp[e.id] = fp;
+      }
+    }
+    // Files that were saved before and are gone now.
+    final removed = <String>[];
+    if (_fp.length > entries.length) {
+      final here = {for (final e in entries) e.id};
+      for (final id in _fp.keys) {
+        if (!here.contains(id)) removed.add(id);
+      }
+      for (final id in removed) {
+        _fp.remove(id);
+      }
+    }
+    // A drive moved over from the older format is sent in full anyway.
+    if (!suppressPending && !_migrate) {
+      for (final e in changed) {
+        pending.add(e.id);
+      }
+    }
+    if (_migrate || !store.hasSnapshot) {
+      // The first save (after an upgrade, or of a new drive): write the
+      // snapshot that later changes are added to.
+      await store.fold(entries);
+      _migrate = false;
+      changed.clear();
+      removed.clear();
+    }
+    // The list of what still has to be published goes to disk before the
+    // changes themselves, so a crash can only repeat work, never lose it.
+    await _writeMeta();
+    await store.append(changed, removed);
+    if (store.needsFold(entries.length)) await store.fold(entries);
+  }
+
+  Future<void> _writeMeta() async {
+    final file = await _metaFile();
     await file.parent.create(recursive: true);
     final tmp = File('${file.path}.tmp');
     await tmp.writeAsString(jsonEncode({
@@ -324,7 +535,16 @@ class DriveState {
       'packs': packs,
       'deviceId': deviceId,
       'ledger': ledger,
-      'entries': [for (final e in entries) e.toJson()],
+      'pending': pending.toList(),
+      'publishedDeleted': publishedDeleted,
+      'needFullIndex': needFullIndex,
+      'deltaVault': deltaVault,
+      'deltaMirror': deltaMirror,
+      'appliedDeltas': appliedDeltas.toList(),
+      'myDeltas': myDeltas.toList(),
+      'snapshotBytes': snapshotBytes,
+      'deltaBytes': deltaBytes,
+      'metaDirty': metaDirty,
     }));
     await tmp.rename(file.path);
   }

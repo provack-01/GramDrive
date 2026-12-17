@@ -7,7 +7,7 @@
 ![Status](https://img.shields.io/badge/status-early%20beta-orange)
 ![Flutter](https://img.shields.io/badge/Flutter-3.50-02569B?logo=flutter&logoColor=white)
 ![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20Android%20%7C%20macOS-blue)
-![Tests](https://img.shields.io/badge/tests-148%20passing-brightgreen)
+![Tests](https://img.shields.io/badge/tests-174%20passing-brightgreen)
 ![Telemetry](https://img.shields.io/badge/telemetry-none-success)
 
 </div>
@@ -36,6 +36,7 @@ GramDrive is built around that risk:
 |---|---|
 | **Private and encrypted** | Optional client-side encryption (Argon2id passphrase, per-file keys, XChaCha20-Poly1305 in 1 MB chunks) with a recovery key. File names and the index are sealed too. Tampering is detected. |
 | **Two-account mirroring** | Server-side copy to a second account. Add it any time, swap roles, or replace a lost account without re-uploading. |
+| **Scales to huge libraries** | The index in Telegram is a full file plus small "what changed" updates, and the drive is saved on your device as a snapshot plus a journal of changes. Saving after each uploaded file stays quick, and updates stay a few kilobytes, even with hundreds of thousands of files. |
 | **Works across devices** | Sign in on a new phone or PC and recover your whole drive from Telegram. Changes from different devices merge safely. |
 | **A real drive in This PC** | Mount your files as a drive in Windows Explorer (WinFsp and rclone), with streaming reads and a local cache that is wiped when you unmount. |
 | **Made for photos** | Media wall with zoom, a **Photos timeline** with date headings and a month scroll bar, **favourites and albums**, a swipe-through gallery viewer whose buttons fade away, video thumbnails, and previews that stay encrypted on disk. |
@@ -138,7 +139,7 @@ lib/
   crypto/      encryption (keys, chunks, index sealing)
   dav/         local WebDAV server and the Windows/macOS drive mount
   ui/          screens: files, upload, settings, sign-in flow, viewer
-test/          148 automated tests (encryption, index merge, recovery, safety)
+test/          174 automated tests (encryption, index merge, recovery, safety)
 ```
 
 Run the tests with `flutter test`.
