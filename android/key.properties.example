@@ -1,0 +1,4 @@
+storePassword=change-me
+keyPassword=change-me
+keyAlias=gramdrive
+storeFile=keystore/your-release.jks

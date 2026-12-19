@@ -75,6 +75,8 @@ class _VideoPageState extends State<VideoPage> {
   Duration _lastSaved = Duration.zero;
   bool _resumed = false;
   double _doubleTapX = 0;
+  bool _usedTicket = false;
+  bool _triedFullDownload = false;
 
   Uint8List? get _thumb => widget.drive.thumbOf(widget.entry);
 
@@ -101,7 +103,7 @@ class _VideoPageState extends State<VideoPage> {
     super.dispose();
   }
 
-  Future<void> _start() async {
+  Future<void> _start({bool allowTicket = true}) async {
     if (_player != null || _opening) return;
     _opening = true;
     final player = mk.Player();
@@ -110,6 +112,7 @@ class _VideoPageState extends State<VideoPage> {
     _error = null;
     _hasPicture = false;
     _resumed = false;
+    if (allowTicket) _triedFullDownload = false;
     _subs
       ..add(player.stream.playing.listen((v) {
         if (!mounted) return;
@@ -150,15 +153,27 @@ class _VideoPageState extends State<VideoPage> {
         widget.onHoldChrome(true);
       }))
       ..add(player.stream.error.listen((e) {
-        if (mounted && e.isNotEmpty) setState(() => _error = e);
+        if (!mounted || e.isEmpty) return;
+        // Streaming failed, often because the file's metadata sits near the
+        // end (common with camera .mov files) and hasn't downloaded yet.
+        // Fall back to a full download instead of leaving a dead end.
+        if (_usedTicket && !_triedFullDownload) {
+          _triedFullDownload = true;
+          _stop();
+          unawaited(_start(allowTicket: false));
+          return;
+        }
+        setState(() => _error = e);
       }));
     try {
-      final ticket = await widget.drive.streamTicket?.call(widget.entry);
+      final ticket = allowTicket ? await widget.drive.streamTicket?.call(widget.entry) : null;
       final mk.Media media;
       if (ticket != null) {
+        _usedTicket = true;
         media = mk.Media(ticket.url, httpHeaders: ticket.headers);
       } else {
-        // No local server: save it first, then play.
+        // No local server, or the stream failed: save it first, then play.
+        _usedTicket = false;
         final file = await widget.drive.previewFile(widget.entry);
         media = mk.Media(file.path);
       }

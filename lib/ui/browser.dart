@@ -12,9 +12,11 @@ import 'package:material_ui/material_ui.dart';
 import '../drive/drive_controller.dart';
 import '../drive/drive_state.dart';
 import '../drive/search.dart';
+import '../platform/android_folder_import.dart';
 import '../telegram/account.dart';
 import 'theme.dart';
 import '../drive/delete_guard.dart';
+import 'album_dialogs.dart';
 import 'delete_dialog.dart';
 import 'doc_viewer.dart';
 import 'transfers.dart';
@@ -37,6 +39,10 @@ enum ViewMode {
 }
 
 enum SortKey { name, date, size, type }
+
+/// Thumbnails are made at 320px on the long side; zooming the media wall
+/// much past that just blows the same pixels up bigger, not sharper.
+const _maxWallZoom = 260.0;
 
 String formatSize(int bytes) {
   const kb = 1024, mb = kb * 1024, gb = mb * 1024;
@@ -228,7 +234,7 @@ class _DriveBrowserState extends State<DriveBrowser> {
       orElse: () => SortKey.name,
     );
     ascending = ui['ascending'] != 'false';
-    wallHeight = (double.tryParse(ui['wallHeight'] ?? '') ?? 160).clamp(60.0, 420.0);
+    wallHeight = (double.tryParse(ui['wallHeight'] ?? '') ?? 160).clamp(60.0, _maxWallZoom);
     // Pictures uploaded before previews existed get theirs in the background.
     WidgetsBinding.instance.addPostFrameCallback((_) => d.buildThumbnails());
   }
@@ -349,6 +355,15 @@ class _DriveBrowserState extends State<DriveBrowser> {
     setState(selected.clear);
   }
 
+  Future<void> _addToAlbum(Set<String> ids) async {
+    final name = await pickAlbum(context, d);
+    if (name == null) return;
+    await d.addToAlbum(ids, name);
+    if (!mounted) return;
+    _toast('Added to "$name"');
+    setState(selected.clear);
+  }
+
   Future<void> _delete(Set<String> ids) async {
     final label = '${ids.length} file${ids.length == 1 ? '' : 's'}';
     // Many files at once: say exactly how many, and ask more firmly.
@@ -422,10 +437,15 @@ class _DriveBrowserState extends State<DriveBrowser> {
   }
 
   Future<void> _restore(DriveEntry e) async {
-    final dir = await FilePicker.getDirectoryPath();
-    if (dir == null) return;
     _toast('Restoring ${e.name}…');
     try {
+      if (AndroidFolderImport.supported) {
+        final saved = await AndroidFolderImport.pickFolderAndSave(d, e);
+        if (saved != null) _toast('Restored to $saved');
+        return;
+      }
+      final dir = await FilePicker.getDirectoryPath();
+      if (dir == null) return;
       _toast('Restored to ${await d.restore(e, dir)}');
     } catch (err) {
       _toast('Restore failed: $err');
@@ -579,7 +599,15 @@ class _DriveBrowserState extends State<DriveBrowser> {
             selected.isEmpty &&
             !selectMode &&
             !_searching;
-        return PopScope(
+        return Focus(
+          onKeyEvent: (node, event) {
+            if (event is! KeyDownEvent || event.logicalKey != LogicalKeyboardKey.escape) {
+              return KeyEventResult.ignored;
+            }
+            Navigator.of(context).maybePop();
+            return KeyEventResult.handled;
+          },
+          child: PopScope(
           canPop: atTop,
           onPopInvokedWithResult: (didPop, _) {
             if (didPop) return;
@@ -638,6 +666,7 @@ class _DriveBrowserState extends State<DriveBrowser> {
                   ),
             ),
         ]),
+        ),
         );
       },
     );
@@ -1026,7 +1055,7 @@ class _DriveBrowserState extends State<DriveBrowser> {
             width: wide ? 120 : 90,
             child: Slider(
               min: 60,
-              max: 420,
+              max: _maxWallZoom,
               value: wallHeight,
               onChanged: (v) => setState(() => wallHeight = v),
               onChangeEnd: (v) => d.setUi('wallHeight', '$v'),
@@ -1047,7 +1076,11 @@ class _DriveBrowserState extends State<DriveBrowser> {
         ),
         IconButton(
           tooltip: 'Trash',
-          icon: const Icon(Icons.delete_outline),
+          icon: Badge(
+            isLabelVisible: d.trashed.isNotEmpty,
+            label: Text('${d.trashed.length}'),
+            child: const Icon(Icons.delete_outline),
+          ),
           onPressed: () => setState(() {
             inTrash = true;
             selected.clear();
@@ -1185,6 +1218,8 @@ class _DriveBrowserState extends State<DriveBrowser> {
               ] else ...[
                 action(Icons.drive_file_move_outlined, 'Move',
                     none ? null : () => _move(Set.of(selected))),
+                action(Icons.photo_album_outlined, 'Add to album',
+                    none ? null : () => _addToAlbum(Set.of(selected))),
                 () {
                   final chosen = [
                     for (final e in d.state.entries)
@@ -1224,7 +1259,9 @@ class _DriveBrowserState extends State<DriveBrowser> {
   }
 
   Future<void> _uploadFolder() async {
-    final dir = await FilePicker.getDirectoryPath();
+    final dir = AndroidFolderImport.supported
+        ? await AndroidFolderImport.pickFolderToLocalCache()
+        : await FilePicker.getDirectoryPath();
     if (dir == null) return;
     final before = d.queue.length;
     await d.addFolder(dir, into: folder);
@@ -1337,6 +1374,8 @@ class _DriveBrowserState extends State<DriveBrowser> {
   }
 
   Widget _detailsRow(_Item item) {
+    // Tight rows suit a mouse; fingers need the full row height.
+    final wide = MediaQuery.sizeOf(context).width >= 760;
     final e = item.entry;
     final isSelected = e != null && selected.contains(e.id);
     return InkWell(
@@ -1350,7 +1389,7 @@ class _DriveBrowserState extends State<DriveBrowser> {
       onLongPress: () => item.isFolder ? _folderMenu(item.folder!) : _toggle(e!),
       child: Container(
         color: isSelected ? Theme.of(context).colorScheme.primaryContainer : null,
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+        padding: EdgeInsets.symmetric(horizontal: 16, vertical: wide ? 6 : 13),
         child: Row(children: [
           SizedBox(width: 36, child: _leading(item, 22, thumbs: false)),
           Expanded(
@@ -1449,7 +1488,8 @@ class _DriveBrowserState extends State<DriveBrowser> {
 
   // ---- Media wall --------------------------------------------------------------
 
-  /// Photos and videos in this folder and everything inside it.
+  /// Photos and videos directly in this folder (not its subfolders: those
+  /// get their own folder row, same as every other view).
   List<DriveEntry> _wallEntries() {
     final base = DriveController.cleanPath(folder);
     final source = inTrash ? d.trashed : d.liveEntries;
@@ -1457,9 +1497,8 @@ class _DriveBrowserState extends State<DriveBrowser> {
       final kind = categoryOf(e.name);
       if (kind != 'photos' && kind != 'videos') return false;
       if (_searching) return _passes(e);
-      if (inTrash || base.isEmpty) return true;
-      final f = DriveController.cleanPath(e.folder);
-      return f == base || f.startsWith('$base/');
+      if (inTrash) return true;
+      return DriveController.cleanPath(e.folder) == base;
     }).toList();
     out.sort((a, b) {
       final r = switch (sortKey) {
@@ -1504,7 +1543,7 @@ class _DriveBrowserState extends State<DriveBrowser> {
   }
 
   void _zoomTo(double value, {bool save = false}) {
-    final next = value.clamp(60.0, 420.0);
+    final next = value.clamp(60.0, _maxWallZoom);
     if ((next - wallHeight).abs() < 1 && !save) return;
     setState(() => wallHeight = next);
     if (save) d.setUi('wallHeight', '$next');
@@ -1537,9 +1576,48 @@ class _DriveBrowserState extends State<DriveBrowser> {
     );
   }
 
+  Widget _folderChips() {
+    if (_searching || inTrash) return const SizedBox.shrink();
+    final folders = d.subfolders(folder);
+    if (folders.isEmpty) return const SizedBox.shrink();
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+      child: Wrap(
+        spacing: 8,
+        runSpacing: 8,
+        children: [
+          for (final f in folders)
+            GestureDetector(
+              onLongPress: () => _folderMenu(f),
+              onSecondaryTap: () => _folderMenu(f),
+              child: ActionChip(
+                avatar: Icon(Icons.folder, size: 18, color: AppTheme.folder(context)),
+                label: Text(_label(f)),
+                onPressed: () => setState(() {
+                  folder = f;
+                  query = '';
+                  _search.clear();
+                }),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
   Widget _wall() {
     final entries = _wallEntries();
-    if (entries.isEmpty) return _emptyFor(media: true);
+    final chips = _folderChips();
+    if (entries.isEmpty) {
+      return Column(children: [chips, Expanded(child: _emptyFor(media: true))]);
+    }
+    return Column(children: [
+      chips,
+      Expanded(child: _wallList(entries)),
+    ]);
+  }
+
+  Widget _wallList(List<DriveEntry> entries) {
     return LayoutBuilder(builder: (context, constraints) {
       final rows = _justify(entries, constraints.maxWidth, wallHeight);
       return Listener(

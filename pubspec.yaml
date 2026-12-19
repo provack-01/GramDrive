@@ -65,6 +65,10 @@ dependencies:
   share_plus: ^13.3.1
   package_info_plus: ^10.2.2
   pdfrx: ^3.7.0
+  heic_native: ^1.2.0
+  receive_sharing_intent: ^1.8.1
+  saf_util: ^3.3.0
+  saf_stream: ^4.1.0
 
 dev_dependencies:
   flutter_test:

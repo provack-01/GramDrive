@@ -52,11 +52,12 @@ void main() {
   });
 
   group('reading the JSON', () {
-    test('date taken and star', () {
+    test('date taken, star and archived', () {
       final i = parseSidecar(
-          '{"title":"a.jpg","photoTakenTime":{"timestamp":"1609459200"},"favorited":true}')!;
+          '{"title":"a.jpg","photoTakenTime":{"timestamp":"1609459200"},"favorited":true,"archived":true}')!;
       expect(i.takenAt, DateTime.utc(2021, 1, 1));
       expect(i.favorite, isTrue);
+      expect(i.archived, isTrue);
     });
 
     test('falls back to the creation time, ignores zero, survives rubbish', () {

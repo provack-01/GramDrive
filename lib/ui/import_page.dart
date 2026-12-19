@@ -329,7 +329,19 @@ class _ImportPageState extends State<ImportPage> {
         ]),
         if (_cloudFolders.isNotEmpty || _cloudChosen.contains('')) ...[
           const SizedBox(height: 8),
-          const Text('What to bring in:'),
+          Row(children: [
+            const Expanded(child: Text('What to bring in:')),
+            TextButton(
+              onPressed: () => setState(() => _cloudChosen
+                ..clear()
+                ..addAll(['', ..._cloudFolders])),
+              child: const Text('Select all'),
+            ),
+            TextButton(
+              onPressed: _cloudChosen.isEmpty ? null : () => setState(_cloudChosen.clear),
+              child: const Text('Deselect all'),
+            ),
+          ]),
           CheckboxListTile(
             dense: true,
             contentPadding: EdgeInsets.zero,

@@ -7,6 +7,7 @@ import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
+import 'package:heic_native/heic_native.dart';
 import 'package:image/image.dart' as img;
 import 'package:fc_native_video_thumbnail/fc_native_video_thumbnail.dart';
 import 'package:flutter/foundation.dart';
@@ -88,13 +89,21 @@ bool isVideoName(String name) => categoryOf(name) == 'videos';
 
 bool isImageName(String name) {
   final ext = name.contains('.') ? name.split('.').last.toLowerCase() : '';
-  return const {'jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp'}.contains(ext);
+  return const {'jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp', 'heic', 'heif'}
+      .contains(ext);
 }
 
 /// Runs in a background isolate: from one decode, makes a small thumbnail
 /// and a mid-size preview (both JPEG). Returns [thumbnail, preview].
 List<Uint8List>? _makeImageSet(Uint8List bytes) {
-  final image = img.decodeImage(bytes);
+  img.Image? image;
+  try {
+    image = img.decodeImage(bytes);
+  } catch (_) {
+    // A broken or unusual file: let the caller try the platform's own
+    // codec instead of crashing the whole preview.
+    return null;
+  }
   if (image == null) return null;
   final upright = img.bakeOrientation(image);
   img.Image fit(int longSide) {
@@ -299,6 +308,7 @@ class _PartStream implements _PartReader {
   int? _fileId;
   String? _path;
   int _size = 0;
+  int _downloadFrom = 0;
   int _prefix = 0;
   bool _done = false;
   StreamSubscription<Map<String, dynamic>>? _sub;
@@ -324,25 +334,29 @@ class _PartStream implements _PartReader {
       final f = (u['file'] as Map).cast<String, dynamic>();
       if (f['id'] == _fileId) _apply(f);
     });
-    if (!_done) {
-      await who.client.send({
+    if (!_done) await _requestFrom(0);
+  }
+
+  Future<void> _requestFrom(int offset) => who.client.send({
         '@type': 'downloadFile',
         'file_id': _fileId,
         'priority': 32,
-        'offset': 0,
+        'offset': offset,
         'limit': 0,
         'synchronous': false,
       });
-    }
-  }
 
   void _apply(Map<String, dynamic> file) {
     final local = (file['local'] as Map).cast<String, dynamic>();
     final path = '${local['path']}';
     if (path.isNotEmpty) _path = path;
+    _downloadFrom = (local['download_offset'] as int?) ?? _downloadFrom;
     _prefix = (local['downloaded_prefix_size'] as int?) ?? _prefix;
     _done = local['is_downloading_completed'] == true;
-    if (_done && _size > 0) _prefix = _size;
+    if (_done && _size > 0) {
+      _downloadFrom = 0;
+      _prefix = _size;
+    }
     final waiting = List.of(_waiting);
     _waiting.clear();
     for (final c in waiting) {
@@ -350,12 +364,28 @@ class _PartStream implements _PartReader {
     }
   }
 
-  /// Waits until at least [bytes] bytes from the start are on disk.
+  bool _covers(int bytes) =>
+      _done || (bytes >= _downloadFrom && bytes <= _downloadFrom + _prefix);
+
+  /// How far a requested byte can be from what is already downloading
+  /// before it counts as a jump (a seek, or a container's metadata sitting
+  /// near the end of the file) rather than just reading a bit ahead of
+  /// ordinary sequential download.
+  static const _jumpGap = 16 * _mib;
+
+  /// Waits until byte [bytes] (an absolute offset in this part) is on disk.
+  /// A request far from what is already downloading makes Telegram jump
+  /// straight there and download from that point on, the same way Telegram's
+  /// own apps support instant seeking, instead of waiting for everything
+  /// before it to arrive first.
   @override
   Future<void> ensure(int bytes) async {
     used = DateTime.now();
     await start();
-    while (!_done && _prefix < bytes) {
+    if (!_covers(bytes) && !_done && (bytes - _downloadFrom).abs() > _jumpGap) {
+      await _requestFrom(bytes);
+    }
+    while (!_done && !_covers(bytes)) {
       final c = Completer<void>();
       _waiting.add(c);
       await c.future.timeout(
@@ -430,6 +460,20 @@ class DriveController extends ChangeNotifier {
   /// Called when uploads start or stop, with a short status line. Android
   /// uses it to show a notification that keeps the app alive in the background.
   void Function(bool active, String text)? onActivity;
+
+  // Counts overlapping long operations (upload run, mirror rebuild/sync) so
+  // one finishing first doesn't tell the background service to stop while
+  // another is still going.
+  int _activityDepth = 0;
+  void _beginActivity(String text) {
+    _activityDepth++;
+    onActivity?.call(true, text);
+  }
+
+  void _endActivity() {
+    if (_activityDepth > 0) _activityDepth--;
+    if (_activityDepth == 0) onActivity?.call(false, '');
+  }
   int? _remotePinnedId;
   UploadItem? _current;
   bool _pauseRequested = false;
@@ -439,7 +483,9 @@ class DriveController extends ChangeNotifier {
 
   /// Whether new uploads are encrypted.
   bool encryptNew = false;
-  static const _secure = FlutterSecureStorage();
+  static const _secure = FlutterSecureStorage(
+    mOptions: MacOsOptions(accountName: 'gramdrive', usesDataProtectionKeychain: false),
+  );
 
   bool get hasEncryption => state.keyBundle != null;
 
@@ -500,6 +546,17 @@ class DriveController extends ChangeNotifier {
   /// many failed, and why it stopped early (if it did).
   void Function(int stored, int failed, String heldBecause)? onRunFinished;
   int _runStored = 0, _runFailed = 0;
+  DateTime? _runStartedAt;
+  double _runStartBytes = 0;
+
+  /// How long the current run has been going, for a stable average speed
+  /// (the per-file pacing gap would make a short recent window too noisy).
+  Duration get runElapsed =>
+      _runStartedAt == null ? Duration.zero : DateTime.now().difference(_runStartedAt!);
+
+  /// Bytes sent since this run started, excluding anything already done
+  /// (e.g. from before a pause) when it began.
+  double get runBytesSinceStart => queueDoneBytes - _runStartBytes;
 
   /// The limit the app works out by itself: new accounts start slowly.
   int get autoCap {
@@ -533,6 +590,9 @@ class DriveController extends ChangeNotifier {
     _thumbDir = Directory(p.join(root.path, 'thumbs'))..createSync(recursive: true);
     _previewDir = Directory(p.join(root.path, 'previews'))
       ..createSync(recursive: true);
+    // macOS/iOS don't guarantee this directory exists; every temp file this
+    // controller writes (index files, thumbnails, download staging) lands here.
+    (await getTemporaryDirectory()).createSync(recursive: true);
     final offline = OfflineStore(Directory(p.join(root.path, 'offline')));
     await offline.load();
     _offline = offline;
@@ -922,8 +982,10 @@ class DriveController extends ChangeNotifier {
     _pauseRequested = false;
     _runStored = 0;
     _runFailed = 0;
+    _runStartedAt = DateTime.now();
+    _runStartBytes = queueDoneBytes;
     if (status.startsWith('Unlock')) status = 'Ready';
-    onActivity?.call(true, 'Uploading');
+    _beginActivity('Uploading');
     notifyListeners();
     final tried = <UploadItem>{};
     try {
@@ -982,11 +1044,15 @@ class DriveController extends ChangeNotifier {
     } finally {
       _current = null;
       running = false;
-      onActivity?.call(false, '');
+      _endActivity();
       notifyListeners();
       onRunFinished?.call(_runStored, _runFailed, holdReason);
       // New files in a kept folder are saved on this device too.
       unawaited(runOffline());
+      // A video whose thumbnail attempt raced the upload itself (still
+      // mid-transfer at the time) is swept up here instead of staying
+      // blank until someone finds "Make missing video previews".
+      unawaited(buildVideoThumbnails());
     }
   }
 
@@ -999,6 +1065,26 @@ class DriveController extends ChangeNotifier {
       onActivity?.call(true, '${item.name}${detail.isEmpty ? '' : ': $detail'}');
     }
     notifyListeners();
+  }
+
+  /// Makes this entry's thumbnail (and, for a picture, its mid-size preview
+  /// too) from the file already on this device, instead of waiting to
+  /// re-download the original from Telegram to do it later.
+  Future<void> _thumbnailFromUpload(DriveEntry e, File source) async {
+    if (_hasThumbOnDisk(e)) return;
+    if (isImageName(e.name) && e.size <= 40 * _mib) {
+      try {
+        await _makeImages(e, source);
+      } catch (_) {
+        // Caught up later by buildThumbnails() instead.
+      }
+    } else if (isVideoName(e.name)) {
+      try {
+        await _makeVideoThumb(e, source);
+      } catch (_) {
+        // Not every video format can be read by the system.
+      }
+    }
   }
 
   Future<void> _process(UploadItem item) async {
@@ -1057,6 +1143,10 @@ class DriveController extends ChangeNotifier {
       if (entry.encrypted && crypto == null) {
         throw TdError(0, 'Unlock encryption first');
       }
+      // Made now, from the file already on this device, so viewing it later
+      // never has to re-download the original just to show a picture, and a
+      // paused or failed upload still gets a thumbnail.
+      await _thumbnailFromUpload(entry, file);
       _mark(item, ItemStatus.uploading, 'Preparing channel');
       final pair = await ensureChannel(entry.channel);
 
@@ -1091,7 +1181,8 @@ class DriveController extends ChangeNotifier {
           _mark(item, ItemStatus.paused, holdReason);
           return;
         }
-        _mark(item, ItemStatus.uploading, 'Part ${i + 1} of $parts');
+        final partWord = parts == 1 ? null : 'Part ${i + 1} of $parts';
+        _mark(item, ItemStatus.uploading, partWord ?? 'Uploading');
         String path = item.path;
         File? partFile;
         final suffix =
@@ -1099,7 +1190,8 @@ class DriveController extends ChangeNotifier {
         if (entry.encrypted) {
           await tmpDir.create(recursive: true);
           partFile = File(p.join(tmpDir.path, '${entry.id}$suffix.gde'));
-          _mark(item, ItemStatus.uploading, 'Encrypting part ${i + 1} of $parts');
+          _mark(item, ItemStatus.uploading,
+              partWord == null ? 'Encrypting' : 'Encrypting $partWord');
           await crypto!.encryptPart(
             source: file,
             start: start,
@@ -1109,7 +1201,7 @@ class DriveController extends ChangeNotifier {
             out: partFile,
           );
           path = partFile.path;
-          _mark(item, ItemStatus.uploading, 'Part ${i + 1} of $parts');
+          _mark(item, ItemStatus.uploading, partWord ?? 'Uploading');
         } else if (parts > 1) {
           await tmpDir.create(recursive: true);
           partFile = await _writePart(file, i, tmpDir.path, item.name);
@@ -1174,19 +1266,6 @@ class DriveController extends ChangeNotifier {
       entry.complete = true;
       await state.save();
       if (!item.separate) await _keepAsVersion(entry);
-      if (isImageName(item.name) && item.size <= 40 * _mib) {
-        try {
-          await _makeImages(entry, file);
-        } catch (_) {
-          // A missing preview is not worth failing the upload for.
-        }
-      } else if (isVideoName(item.name)) {
-        try {
-          await _makeVideoThumb(entry, file);
-        } catch (_) {
-          // Not every video format can be read by the system.
-        }
-      }
       _scheduleIndex();
       item.progress = 1;
       item.entryId = entry.id;
@@ -1439,6 +1518,7 @@ class DriveController extends ChangeNotifier {
       _say('There is no mirror account yet');
       return;
     }
+    _beginActivity('Syncing mirror');
     try {
       for (final entry in state.entries
           .where((e) => e.vaultMsgIds.length == e.parts)) {
@@ -1450,6 +1530,8 @@ class DriveController extends ChangeNotifier {
       _say('Mirror is up to date');
     } on TdError catch (e) {
       _say('Mirror sync failed: ${e.message}');
+    } finally {
+      _endActivity();
     }
   }
 
@@ -1468,9 +1550,51 @@ class DriveController extends ChangeNotifier {
   /// Makes sure the channel pair for [key] exists: a private vault channel,
   /// a private mirror channel, and the mirror joined to the vault. Created
   /// only when the first file of that kind arrives, with pauses in between.
+  /// Whether [who]'s session knows [chatId], loading its dialog list first
+  /// if needed (a fresh TDLib session, e.g. after a database reset, doesn't
+  /// know about saved chat ids until the dialog list has been loaded once).
+  Future<bool> _chatKnown(AccountController who, int chatId) async {
+    Future<bool> known() async {
+      try {
+        await who.client.send({'@type': 'getChat', 'chat_id': chatId});
+        return true;
+      } on TdError {
+        return false;
+      }
+    }
+
+    if (await known()) return true;
+    for (final list in const ['chatListMain', 'chatListArchive']) {
+      for (var i = 0; i < 30; i++) {
+        try {
+          await who.client.send({
+            '@type': 'loadChats',
+            'chat_list': {'@type': list},
+            'limit': 100,
+          });
+        } on TdError catch (e) {
+          if (e.code == 404) break; // everything is loaded
+          rethrow;
+        }
+      }
+      if (await known()) return true;
+    }
+    return false;
+  }
+
   Future<ChatPair> ensureChannel(String key) async {
     final existing = chatsOf(key);
-    if (existing != null) return existing;
+    if (existing != null) {
+      final vaultOk = await _chatKnown(vault, existing.vault);
+      final mirrorOk =
+          existing.mirror == 0 || await _chatKnown(mirror, existing.mirror);
+      if (vaultOk && mirrorOk) return existing;
+      // Stale reference: this account's session has no record of the chat
+      // (e.g. a database reset, or the channel was left/deleted). Forget it
+      // and make a fresh one below instead of failing forever.
+      state.channels.remove(key);
+      await state.save();
+    }
     final title = _channelTitles[key] ?? 'GramDrive $key';
     final vaultChat = await _createChannel(vault, title);
     if (!mirrorReady) {
@@ -1625,11 +1749,13 @@ class DriveController extends ChangeNotifier {
     await _changed();
   }
 
-  /// Stars a file and puts it in albums, for something that was imported.
-  /// Adds only: it never removes a star or an album.
+  /// Stars a file, archives it and puts it in albums, for something that was
+  /// imported. Adds only: it never removes a star, un-archives, or drops an
+  /// album.
   Future<void> applyImportedMeta(
     String entryId, {
     bool favorite = false,
+    bool archived = false,
     List<String> albums = const [],
   }) async {
     final matches = state.entries.where((e) => e.id == entryId);
@@ -1638,6 +1764,10 @@ class DriveController extends ChangeNotifier {
     var changed = false;
     if (favorite && !e.favorite) {
       e.favorite = true;
+      changed = true;
+    }
+    if (archived && !e.archived) {
+      e.archived = true;
       changed = true;
     }
     final merged = {...e.albums, ...albums}.toList()..sort();
@@ -2650,6 +2780,25 @@ class DriveController extends ChangeNotifier {
     return fixed;
   }
 
+  /// A file confirmed gone from the vault can't be copied back from
+  /// anywhere: clears its record so the same file, offered again, is
+  /// uploaded afresh instead of being skipped as "already stored".
+  Future<int> markVaultMissingForReupload(VerifyReport report) async {
+    final ids = {for (final m in report.missingVault) m.entry.id};
+    var marked = 0;
+    for (final e in state.entries) {
+      if (!ids.contains(e.id)) continue;
+      e.vaultMsgIds.clear();
+      e.mirrorMsgIds.clear();
+      e.complete = false;
+      e.inFlightVault = null;
+      e.inFlightMirror = null;
+      marked++;
+    }
+    if (marked > 0) await state.save();
+    return marked;
+  }
+
   /// Moves a folder's files to the Trash and removes the folder.
   Future<void> trashFolder(String path) async {
     final c = cleanPath(path);
@@ -2996,7 +3145,13 @@ class DriveController extends ChangeNotifier {
   Future<void> _makeImages(DriveEntry e, File source) async {
     if (e.encrypted && crypto == null) return;
     final bytes = await source.readAsBytes();
-    final set = await Isolate.run(() => _makeImageSet(bytes));
+    var set = await Isolate.run(() => _makeImageSet(bytes));
+    if (set == null) {
+      final converted = await _heicToJpegBytes(source);
+      if (converted != null) {
+        set = await Isolate.run(() => _makeImageSet(converted));
+      }
+    }
     if (set == null) return;
     if (e.encrypted) {
       await _thumbFile(e, sealed: true)
@@ -3012,6 +3167,18 @@ class DriveController extends ChangeNotifier {
     _put(_thumbLru, e.id, set[0], _thumbLimit);
     _put(_previewLru, e.id, set[1], _previewLimit);
     _scheduleNotify();
+  }
+
+  /// Converts a photo to PNG bytes via the platform's own image codec, for
+  /// whatever the `image` package cannot decode itself: HEIC/HEIF always,
+  /// and on macOS/iOS also odd camera JPEG variants (progressive, CMYK, and
+  /// the like) since ImageIO reads far more than just HEIC there.
+  Future<Uint8List?> _heicToJpegBytes(File source) async {
+    try {
+      return await HeicNative.convertToBytes(source.path);
+    } catch (_) {
+      return null;
+    }
   }
 
   /// A picture sized for the screen (up to 1600 px). Instant when it has
@@ -4041,6 +4208,7 @@ class DriveController extends ChangeNotifier {
     state.recoveryStep = 'rebuilding';
     await state.save();
     notifyListeners();
+    _beginActivity('Rebuilding mirror');
     try {
       // 1. A mirror channel for each vault channel.
       for (final key in ['main', ...state.channels.keys]) {
@@ -4103,6 +4271,80 @@ class DriveController extends ChangeNotifier {
       return 'Stopped: ${e.message}';
     } finally {
       rebuilding = false;
+      _endActivity();
+      notifyListeners();
+    }
+  }
+
+  /// How much local disk space previews, thumbnails and downloaded Telegram
+  /// files use on this device right now. None of it is unique: everything
+  /// can be fetched from Telegram again once it is cleared.
+  Future<int> cacheBytes() async {
+    var total = 0;
+    for (final dir in [_previewDir, _thumbDir]) {
+      if (!await dir.exists()) continue;
+      await for (final f in dir.list(recursive: true)) {
+        if (f is File) {
+          try {
+            total += await f.length();
+          } catch (_) {}
+        }
+      }
+    }
+    for (final who in {vault, mirror}) {
+      if (who.step != AuthStep.ready) continue;
+      try {
+        final r = await who.client.send({'@type': 'getStorageStatisticsFast'});
+        total += (r['files_size'] as int?) ?? 0;
+      } catch (_) {}
+    }
+    return total;
+  }
+
+  bool clearingCache = false;
+
+  /// Deletes previews and thumbnails (both rebuilt on demand) and every
+  /// downloaded Telegram file that was not explicitly kept with "Keep on
+  /// this device" (those live in their own, separate folder, untouched
+  /// here). Nothing is removed from Telegram.
+  Future<void> clearCache() async {
+    clearingCache = true;
+    notifyListeners();
+    try {
+      // A thumbnail is only safe to delete once it is also packed into
+      // Telegram; otherwise it has no backup and clearing it would leave
+      // that photo blank in the grid until it is opened and redownloaded.
+      try {
+        await flushThumbPacks(all: true);
+      } catch (_) {}
+      for (final dir in [_thumbDir, _previewDir]) {
+        if (await dir.exists()) {
+          await dir.delete(recursive: true);
+          await dir.create(recursive: true);
+        }
+      }
+      _thumbLru.clear();
+      _previewLru.clear();
+      _thumbMissing.clear();
+      for (final who in {vault, mirror}) {
+        if (who.step != AuthStep.ready) continue;
+        try {
+          await who.client.send({
+            '@type': 'optimizeStorage',
+            'size': 0,
+            'ttl': 0,
+            'count': 0,
+            'immunity_delay': 0,
+            'file_types': <Map<String, dynamic>>[],
+            'chat_ids': <int>[],
+            'exclude_chat_ids': <int>[],
+            'return_deleted_file_statistics': false,
+            'chat_limit': 0,
+          });
+        } catch (_) {}
+      }
+    } finally {
+      clearingCache = false;
       notifyListeners();
     }
   }
@@ -4127,5 +4369,61 @@ class DriveController extends ChangeNotifier {
     }
     _say('Not set up yet');
     notifyListeners();
+  }
+
+  /// Deletes every GramDrive channel from Telegram (vault, mirror, and every
+  /// per-type channel), then forgets the drive on this device. There is no
+  /// undo: every file, folder and album in Telegram is gone, and a fresh
+  /// vault is created next time the drive is set up. Call only after the
+  /// user has confirmed this in the UI. Returns a summary to show them,
+  /// since a channel this account can no longer reach stays behind in
+  /// Telegram and needs deleting by hand.
+  Future<String> resetEverything() async {
+    if (running || rebuilding) {
+      throw TdError(409, 'An upload or mirror rebuild is in progress');
+    }
+    final chats = (state.indexJson()['chats'] as Map).values.cast<List>();
+    var deleted = 0, failed = 0;
+    for (final pair in chats) {
+      final vaultId = pair.isNotEmpty ? pair[0] as int : 0;
+      final mirrorId = pair.length > 1 ? pair[1] as int : 0;
+      if (vaultId != 0) {
+        if (await _deleteChat(vault, vaultId)) {
+          deleted++;
+        } else {
+          failed++;
+        }
+      }
+      if (mirrorId != 0) {
+        if (await _deleteChat(mirror, mirrorId)) {
+          deleted++;
+        } else {
+          failed++;
+        }
+      }
+    }
+    await forgetDriveOnThisDevice();
+    final channel = deleted == 1 ? 'channel' : 'channels';
+    return failed == 0
+        ? 'Deleted $deleted $channel from Telegram. GramDrive is empty; set it '
+            'up again whenever you like.'
+        : 'Deleted $deleted $channel from Telegram, but $failed could not be '
+            'reached and are still there. Open Telegram and delete them by '
+            'hand. GramDrive itself is empty; set it up again whenever you '
+            'like.';
+  }
+
+  /// Makes sure [who]'s session knows [chatId] before trying to delete it: a
+  /// chat TDLib has never loaded (common right after a fresh sign-in) fails
+  /// silently otherwise, leaving it behind in Telegram with the reset
+  /// reporting success anyway.
+  Future<bool> _deleteChat(AccountController who, int chatId) async {
+    if (!await _chatKnown(who, chatId)) return false;
+    try {
+      await who.client.send({'@type': 'deleteChat', 'chat_id': chatId});
+      return true;
+    } on TdError {
+      return false;
+    }
   }
 }

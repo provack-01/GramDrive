@@ -9,7 +9,9 @@ import 'td_service.dart';
 /// Keeps the chosen proxy (it can hold a password, so it lives in the system's
 /// secure storage) and gives it to every account.
 class ProxyService {
-  static const _storage = FlutterSecureStorage();
+  static const _storage = FlutterSecureStorage(
+    mOptions: MacOsOptions(accountName: 'gramdrive', usesDataProtectionKeychain: false),
+  );
   static const _key = 'telegram_proxy';
 
   static Future<ProxyConfig?> load() async {

@@ -64,6 +64,8 @@ class StoragePage extends StatelessWidget {
                 ..._protection(context, o),
                 const SectionHeader('On this device'),
                 ..._offline(context),
+                const SectionHeader('Local cache'),
+                _CacheSection(drive: drive),
                 const SectionHeader('Could be tidied'),
                 ..._tidy(context, o),
               ]),
@@ -225,5 +227,71 @@ class StoragePage extends StatelessWidget {
         subtitle: 'Kept so you can go back to an older copy of a file.',
       ),
     ];
+  }
+}
+
+/// Previews, thumbnails and downloaded Telegram files sitting on this
+/// device right now, with a button to clear them, like a browser cache.
+class _CacheSection extends StatefulWidget {
+  const _CacheSection({required this.drive});
+  final DriveController drive;
+
+  @override
+  State<_CacheSection> createState() => _CacheSectionState();
+}
+
+class _CacheSectionState extends State<_CacheSection> {
+  int? _bytes;
+
+  @override
+  void initState() {
+    super.initState();
+    _refresh();
+  }
+
+  Future<void> _refresh() async {
+    final bytes = await widget.drive.cacheBytes();
+    if (mounted) setState(() => _bytes = bytes);
+  }
+
+  Future<void> _clear() async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Clear cache?'),
+        content: const Text(
+          'Removes previews, thumbnails and downloaded copies kept on this '
+          'device to speed up browsing and playback. Nothing is deleted from '
+          'Telegram, and files you chose to "Keep on this device" are not '
+          'touched. Everything else is fetched again next time you need it.',
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Cancel')),
+          FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('Clear cache')),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    await widget.drive.clearCache();
+    await _refresh();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final bytes = _bytes;
+    final clearing = widget.drive.clearingCache;
+    return ActionTile(
+      icon: Icons.cleaning_services_outlined,
+      title: bytes == null ? 'Checking local cache…' : '${_size(bytes)} used on this device',
+      subtitle: 'Previews, thumbnails and downloaded copies. Safe to clear; '
+          '"Keep on this device" files are not touched.',
+      trailing: clearing
+          ? const SizedBox(
+              width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2))
+          : TextButton(
+              onPressed: (bytes ?? 0) == 0 ? null : _clear,
+              child: const Text('Clear cache'),
+            ),
+    );
   }
 }

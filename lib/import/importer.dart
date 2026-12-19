@@ -426,8 +426,13 @@ class ImportJob extends ChangeNotifier {
     if (_done.add(idx)) stored++;
     _doneKeys.add(_key(f));
     final id = item.entryId;
-    if (id != null && ((keepStars && f.favorite) || f.albums.isNotEmpty)) {
-      unawaited(drive.applyImportedMeta(id, favorite: keepStars && f.favorite, albums: f.albums));
+    if (id != null && ((keepStars && f.favorite) || f.archived || f.albums.isNotEmpty)) {
+      unawaited(drive.applyImportedMeta(
+        id,
+        favorite: keepStars && f.favorite,
+        archived: f.archived,
+        albums: f.albums,
+      ));
     }
     _saveSoon();
     notifyListeners();

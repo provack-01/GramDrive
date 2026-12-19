@@ -22,7 +22,9 @@ class DriveService extends ChangeNotifier {
   DavServer? _server;
   String? _token;
   Directory? _work;
-  static const _storage = FlutterSecureStorage();
+  static const _storage = FlutterSecureStorage(
+    mOptions: MacOsOptions(accountName: 'gramdrive', usesDataProtectionKeychain: false),
+  );
 
   bool get serverRunning => _server?.running ?? false;
   int get port => _server?.port ?? 0;

@@ -63,20 +63,15 @@ class TransfersSheet extends StatefulWidget {
 class _TransfersSheetState extends State<TransfersSheet> {
   _Filter _filter = _Filter.all;
   Timer? _clock;
-  final _samples = <(DateTime, double)>[];
 
   DriveController get d => widget.drive;
 
   @override
   void initState() {
     super.initState();
-    // Once a second: note how many bytes are done, to work out the speed.
+    // So "Time left" keeps ticking even between files, when no bytes move.
     _clock = Timer.periodic(const Duration(seconds: 1), (_) {
-      if (!mounted) return;
-      final now = DateTime.now();
-      _samples.add((now, d.queueDoneBytes));
-      _samples.removeWhere((s) => now.difference(s.$1).inSeconds > 12);
-      setState(() {});
+      if (mounted) setState(() {});
     });
   }
 
@@ -86,14 +81,13 @@ class _TransfersSheetState extends State<TransfersSheet> {
     super.dispose();
   }
 
-  /// Bytes per second over the last few seconds, or 0 when nothing moves.
+  /// Bytes per second, averaged over the whole run so far. A short recent
+  /// window would be thrown off by the pacing gap between files, which can
+  /// leave little or nothing moving for several seconds at a time.
   double get _speed {
-    if (!d.running || _samples.length < 3) return 0;
-    final first = _samples.first;
-    final last = _samples.last;
-    final seconds = last.$1.difference(first.$1).inMilliseconds / 1000;
-    if (seconds < 2) return 0;
-    final rate = (last.$2 - first.$2) / seconds;
+    final seconds = d.runElapsed.inMilliseconds / 1000;
+    if (!d.running || seconds < 2) return 0;
+    final rate = d.runBytesSinceStart / seconds;
     return rate > 0 ? rate : 0;
   }
 

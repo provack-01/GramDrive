@@ -16,12 +16,14 @@ class ExportFile {
 
 /// What Google keeps about a photo in its small JSON file.
 class SidecarInfo {
-  const SidecarInfo({this.takenAt, this.favorite = false});
+  const SidecarInfo({this.takenAt, this.favorite = false, this.archived = false});
   final DateTime? takenAt;
   final bool favorite;
+  final bool archived;
 }
 
-/// Reads the date taken and the star from a Google Photos JSON file.
+/// Reads the date taken, the star and the archived flag from a Google
+/// Photos JSON file.
 SidecarInfo? parseSidecar(String text) {
   try {
     final j = jsonDecode(text);
@@ -38,7 +40,11 @@ SidecarInfo? parseSidecar(String text) {
         }
       }
     }
-    return SidecarInfo(takenAt: at, favorite: j['favorited'] == true);
+    return SidecarInfo(
+      takenAt: at,
+      favorite: j['favorited'] == true,
+      archived: j['archived'] == true,
+    );
   } catch (_) {
     return null;
   }
@@ -164,6 +170,7 @@ class PlannedFile {
     required this.size,
     this.takenAt,
     this.favorite = false,
+    this.archived = false,
     List<String>? albums,
     this.guessedDate = false,
   }) : albums = albums ?? [];
@@ -181,6 +188,7 @@ class PlannedFile {
   final int size;
   final DateTime? takenAt;
   final bool favorite;
+  final bool archived;
   final List<String> albums;
 }
 
@@ -240,6 +248,7 @@ ImportPlan planTakeout(
             ? '$root/${yearMonthFolder(local)}'
             : '$root/${local.year}';
     final fav = members.any((m) => infos[m.$1.path]?.favorite == true);
+    final arch = members.any((m) => infos[m.$1.path]?.archived == true);
     plan.duplicates += members.length - 1;
     if (fav) plan.favorites++;
     plan.albums.addAll(albums);
@@ -250,6 +259,7 @@ ImportPlan planTakeout(
       size: primary.size,
       takenAt: taken,
       favorite: fav,
+      archived: arch,
       albums: albums,
       guessedDate: info?.takenAt == null,
     ));

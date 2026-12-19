@@ -90,7 +90,7 @@ Nothing can guarantee a Telegram account is never restricted, but GramDrive avoi
 |---|---|
 | Windows | Built and used daily. Includes the drive in This PC. |
 | Android | Builds and installs. Background upload and camera backup are in place; broader testing is ongoing. |
-| macOS | Code included, **not yet tested** (needs a Mac). |
+| macOS | Builds, installs and runs day to day. |
 | iOS, Linux | Not targeted yet. |
 
 ## Getting started
@@ -127,6 +127,19 @@ flutter build windows --release --dart-define-from-file=secrets.json
 ```
 
 The Android build bundles the Telegram library (TDLib). **On Windows, TDLib must be built once** and placed in `windows/tdlib/windows-x64/tdjson.dll`; see [Building TDLib for Windows](#building-tdlib-for-windows).
+
+### Android release signing
+
+Without any setup, `flutter build apk --release` signs with Flutter's debug keys, which is fine for trying it on your own phone. To publish your own build (e.g. to the Play Store), create your own keystore and it will be picked up automatically:
+
+```bash
+keytool -genkeypair -v -keystore android/app/keystore/release.jks \
+  -alias gramdrive -keyalg RSA -keysize 2048 -validity 10000
+cp android/key.properties.example android/key.properties
+# edit android/key.properties with the passwords you just chose and the storeFile path above
+```
+
+`android/key.properties` and any `.jks`/`.keystore` file are git-ignored and must never be committed — whoever holds that file can sign updates to your app identity, and if it is ever lost there is no way to recover it.
 
 ### Building TDLib for Windows
 
@@ -184,7 +197,7 @@ GramDrive is an independent project. It is **not affiliated with, endorsed by, o
 
 ## Contributing
 
-Issues and ideas are welcome. Please run `flutter analyze` and `flutter test` before opening a pull request, and never include API keys, sessions or personal files in an issue or commit. To report a security problem, use the repository's private *Report a vulnerability* option instead of a public issue.
+Issues and ideas are welcome. Please run `flutter analyze` and `flutter test` before opening a pull request, and never include API keys, sessions, signing keystores/passwords or personal files in an issue or commit. To report a security problem, use the repository's private *Report a vulnerability* option instead of a public issue.
 
 ## Acknowledgements
 

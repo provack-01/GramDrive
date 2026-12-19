@@ -7,6 +7,7 @@ import 'package:material_ui/material_ui.dart';
 import '../drive/delete_guard.dart';
 import '../drive/drive_controller.dart';
 import '../drive/drive_state.dart';
+import '../platform/android_folder_import.dart';
 import 'delete_dialog.dart';
 
 void toast(BuildContext context, String text) {
@@ -16,11 +17,16 @@ void toast(BuildContext context, String text) {
 
 /// Saves a copy of a file to a folder the owner picks.
 Future<void> saveCopy(BuildContext context, DriveController d, DriveEntry e) async {
-  final dir = await FilePicker.getDirectoryPath();
-  if (dir == null) return;
   if (!context.mounted) return;
   toast(context, 'Saving ${e.name}…');
   try {
+    if (AndroidFolderImport.supported) {
+      final saved = await AndroidFolderImport.pickFolderAndSave(d, e);
+      if (saved != null && context.mounted) toast(context, 'Saved to $saved');
+      return;
+    }
+    final dir = await FilePicker.getDirectoryPath();
+    if (dir == null) return;
     final saved = await d.restore(e, dir);
     if (context.mounted) toast(context, 'Saved to $saved');
   } catch (err) {

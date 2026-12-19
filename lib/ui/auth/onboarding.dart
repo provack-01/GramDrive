@@ -6,6 +6,7 @@ import 'package:flutter_animate/flutter_animate.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../../background/background_uploads.dart';
 import '../../crypto/crypto_vault.dart';
 import '../../drive/drive_controller.dart';
 import '../../drive/index_codec.dart';
@@ -163,8 +164,11 @@ class Onboarding extends StatefulWidget {
 enum _MirrorPhase { intro, signIn, copying }
 
 class _OnboardingState extends State<Onboarding> {
-  static const _storage = FlutterSecureStorage();
+  static const _storage = FlutterSecureStorage(
+    mOptions: MacOsOptions(accountName: 'gramdrive', usesDataProtectionKeychain: false),
+  );
   bool? _welcomedBefore; // null while we look
+  bool? _permsAskedBefore; // null while we look; only matters on Android
   bool _welcomed = false;
   bool _wantsRecover = false;
   bool _sawSignIn = false;
@@ -179,8 +183,16 @@ class _OnboardingState extends State<Onboarding> {
   @override
   void initState() {
     super.initState();
-    _storage.read(key: 'welcomed').then((v) {
-      if (mounted) setState(() => _welcomedBefore = v == 'yes');
+    Future.wait([
+      _storage.read(key: 'welcomed'),
+      _storage.read(key: 'permsAsked'),
+    ]).then((v) {
+      if (mounted) {
+        setState(() {
+          _welcomedBefore = v[0] == 'yes';
+          _permsAskedBefore = v[1] == 'yes';
+        });
+      }
     });
   }
 
@@ -284,7 +296,7 @@ class _OnboardingState extends State<Onboarding> {
 
   Widget _page(BuildContext context) {
     // Looking at what is stored, or at Telegram starting up.
-    if (_welcomedBefore == null || _starting) {
+    if (_welcomedBefore == null || _permsAskedBefore == null || _starting) {
       return const _Splash(key: ValueKey('splash'));
     }
 
@@ -301,6 +313,9 @@ class _OnboardingState extends State<Onboarding> {
     if (!d.loaded) return const _Splash(key: ValueKey('loading'));
     if (!d.isSetUp) return _drive(context);
     if (_mirrorPending) return _mirrorStep(context);
+    if (BackgroundUploads.supported && _permsAskedBefore != true) {
+      return _permissionsStep(context);
+    }
 
     if (!_finishing) {
       _finishing = true;
@@ -593,6 +608,73 @@ class _OnboardingState extends State<Onboarding> {
           ]),
         );
     }
+  }
+
+  // ---- Permissions (Android only) --------------------------------------------
+
+  Future<void> _choosePermissions(bool allow) async {
+    if (allow) await BackgroundUploads.requestPermissions();
+    await _storage.write(key: 'permsAsked', value: 'yes');
+    if (mounted) setState(() => _permsAskedBefore = true);
+  }
+
+  Widget _permissionsStep(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    Widget row(IconData icon, String title, String body) => Padding(
+          padding: const EdgeInsets.symmetric(vertical: 10),
+          child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Icon(icon, color: scheme.primary),
+            const SizedBox(width: 14),
+            Expanded(
+              child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                Text(title, style: const TextStyle(fontWeight: FontWeight.w600)),
+                Text(body,
+                    style: TextStyle(
+                        height: 1.4, color: scheme.onSurface.withValues(alpha: 0.75))),
+              ]),
+            ),
+          ]),
+        );
+    return Center(
+      key: const ValueKey('perms'),
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 460),
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.all(28),
+          child: Column(children: [
+            _logoBadge(context, size: 72),
+            const SizedBox(height: 20),
+            Text('Keep backups running', style: Theme.of(context).textTheme.headlineSmall),
+            const SizedBox(height: 8),
+            Text(
+              'Two quick permissions keep an upload going after you lock the '
+              'screen or switch apps.',
+              textAlign: TextAlign.center,
+              style: TextStyle(height: 1.45, color: scheme.onSurface.withValues(alpha: 0.75)),
+            ),
+            const SizedBox(height: 20),
+            row(Icons.notifications_outlined, 'Notifications',
+                'Shows a quiet notification while GramDrive is uploading in the background.'),
+            row(Icons.battery_charging_full_outlined, 'Skip battery optimization',
+                'Otherwise Android can pause a long upload after a few minutes.'),
+            const SizedBox(height: 24),
+            SizedBox(
+              width: double.infinity,
+              height: 54,
+              child: FilledButton(
+                onPressed: () => _choosePermissions(true),
+                child: const Text('Allow'),
+              ),
+            ),
+            const SizedBox(height: 8),
+            TextButton(
+              onPressed: () => _choosePermissions(false),
+              child: const Text('Not now'),
+            ),
+          ]),
+        ),
+      ),
+    );
   }
 }
 

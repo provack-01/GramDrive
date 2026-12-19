@@ -75,7 +75,9 @@ class AccountController extends ChangeNotifier {
 
   TdClient? _client;
   TdClient get client => _client!;
-  static const _storage = FlutterSecureStorage();
+  static const _storage = FlutterSecureStorage(
+    mOptions: MacOsOptions(accountName: 'gramdrive', usesDataProtectionKeychain: false),
+  );
 
   Future<void> start() async {
     if (!hasApiCredentials) {

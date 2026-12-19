@@ -12,6 +12,8 @@ import 'dart:io';
 import 'package:desktop_drop/desktop_drop.dart';
 
 import 'background/background_uploads.dart';
+import 'background/share_intent.dart';
+import 'platform/android_folder_import.dart';
 import 'crypto/crypto_vault.dart';
 import 'drive/drive_controller.dart';
 import 'drive/drive_state.dart';
@@ -29,14 +31,9 @@ import 'platform/app_log.dart';
 import 'platform/notifier.dart';
 import 'telegram/proxy_service.dart';
 import 'ui/auth/onboarding.dart';
-import 'ui/checkup_page.dart';
-import 'ui/duplicates_page.dart';
-import 'ui/storage_page.dart';
 import 'platform/health_scheduler.dart';
-import 'ui/export_page.dart';
-import 'export/export_job.dart';
-import 'ui/restore_test_page.dart';
 import 'ui/browser.dart';
+import 'ui/import_page.dart';
 import 'ui/photos_page.dart';
 import 'ui/sections.dart';
 import 'ui/transfers.dart';
@@ -73,6 +70,19 @@ class GramDriveApp extends StatelessWidget {
       supportedLocales: const [Locale('en')],
       localizationsDelegates: const [CountryLocalizations.delegate],
       home: const AccountsPage(),
+      builder: (context, child) => Focus(
+        autofocus: true,
+        // A page can still act on Escape itself (closing a preview, say)
+        // before this ever sees it; this is only the last-resort catch so
+        // a stray Escape never reaches the window and minimises it.
+        onKeyEvent: (node, event) {
+          if (event is KeyDownEvent && event.logicalKey == LogicalKeyboardKey.escape) {
+            return KeyEventResult.handled;
+          }
+          return KeyEventResult.ignored;
+        },
+        child: child!,
+      ),
     );
   }
 }
@@ -100,6 +110,7 @@ class _AccountsPageState extends State<AccountsPage> {
   late final health = HealthScheduler(drive);
   late final service = DriveService(drive);
   late final shellIntegration = DesktopShell(drive);
+  late final shareIntent = ShareIntent(drive);
   bool _dragging = false;
   bool _onboarding = true;
   bool _driveLoading = false;
@@ -134,6 +145,7 @@ class _AccountsPageState extends State<AccountsPage> {
   void initState() {
     super.initState();
     BackgroundUploads.init();
+    shareIntent.start();
     drive.conditionsProvider = readDeviceConditions;
     drive.streamTicket = _streamTicket;
     drive.onRunFinished = _announceRun;
@@ -147,9 +159,6 @@ class _AccountsPageState extends State<AccountsPage> {
         BackgroundUploads.stop();
       }
     };
-    WidgetsBinding.instance.addPostFrameCallback(
-      (_) => BackgroundUploads.requestPermissions(),
-    );
     // Start one after the other so the two logins never race.
     () async {
       for (final account in accounts) {
@@ -217,6 +226,26 @@ class _AccountsPageState extends State<AccountsPage> {
                     subtitle: 'What is stored, how safe it is, and what is sending.',
                   ),
                   DrivePanel(drive: drive, accounts: accounts),
+                  if (!Platform.isAndroid)
+                    ListenableBuilder(
+                      listenable: importJob,
+                      builder: (context, _) => Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          const SectionHeader('Import'),
+                          ActionTile(
+                            icon: Icons.move_down_outlined,
+                            title: 'Import from Google Photos, OneDrive or a folder',
+                            subtitle: importJob.busy
+                                ? 'Importing: ${importJob.stored} of ${importJob.total} stored'
+                                : 'Keeps real dates, albums and stars. Slow and careful on purpose.',
+                            onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(
+                              builder: (_) => ImportPage(drive: drive, job: importJob),
+                            )),
+                          ),
+                        ],
+                      ),
+                    ),
                 ],
               ),
             ),
@@ -230,7 +259,6 @@ class _AccountsPageState extends State<AccountsPage> {
                 service: service,
                 autoBackup: autoBackup,
                 phoneBackup: phoneBackup,
-                importJob: importJob,
                 accounts: accounts),
           ),
         ),
@@ -326,7 +354,6 @@ class DrivePanel extends StatefulWidget {
 
 class _DrivePanelState extends State<DrivePanel> {
   bool _loading = false;
-  late final exportJob = ExportJob(widget.drive);
 
   DriveController get d => widget.drive;
 
@@ -362,86 +389,6 @@ class _DrivePanelState extends State<DrivePanel> {
     );
   }
 
-  Future<void> _setUpEncryption() async {
-    final first = await _ask('Choose a passphrase',
-        'At least 10 characters. There is no way to reset it.');
-    if (first == null) return;
-    if (first.length < 10) return _toast('Use at least 10 characters');
-    final second = await _ask('Repeat the passphrase', 'Passphrase');
-    if (second != first) return _toast('The passphrases did not match');
-    _toast('Creating keys…');
-    final recovery = await d.setUpEncryption(first);
-    if (!mounted) return;
-    await showDialog<void>(
-      context: context,
-      barrierDismissible: false,
-      builder: (context) => AlertDialog(
-        title: const Text('Save your recovery key'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            const Text('If you forget the passphrase, this key is the only '
-                'way to open your encrypted files. Store it somewhere safe '
-                'and offline. It is shown only once.'),
-            const SizedBox(height: 12),
-            SelectableText(recovery,
-                style: const TextStyle(fontFamily: 'Consolas', fontSize: 16)),
-          ],
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Clipboard.setData(ClipboardData(text: recovery)),
-            child: const Text('Copy'),
-          ),
-          FilledButton(
-            onPressed: () {
-              // Remembered, so "Check my drive" can tell you did it.
-              d.setUi('recoveryKeySaved', 'true');
-              Navigator.pop(context);
-            },
-            child: const Text('I have saved it'),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Future<void> _verify() async {
-    _toast('Checking every part in both channels. This can take a while.');
-    try {
-      final report = await d.verifyBackups();
-      if (!mounted) return;
-      await showDialog<void>(
-        context: context,
-        builder: (context) => AlertDialog(
-          title: Text(report.clean
-              ? 'All backups are intact'
-              : 'Some copies are missing'),
-          content: Text(report.summary),
-          actions: [
-            if (report.repairable > 0)
-              TextButton(
-                onPressed: () async {
-                  Navigator.pop(context);
-                  _toast('Copying ${report.repairable} parts to the mirror…');
-                  final n = await d.repairMirror(report);
-                  _toast('Copied $n parts back to the mirror');
-                },
-                child: Text('Repair mirror (${report.repairable})'),
-              ),
-            FilledButton(
-              onPressed: () => Navigator.pop(context),
-              child: const Text('Close'),
-            ),
-          ],
-        ),
-      );
-    } catch (e) {
-      _toast('$e');
-    }
-  }
-
   /// New device: find the drive in Telegram and rebuild it. If the index is
   /// encrypted, ask for the passphrase or recovery key and try again.
   Future<void> _recover() async {
@@ -468,278 +415,6 @@ class _DrivePanelState extends State<DrivePanel> {
         return;
       }
     }
-  }
-
-  Future<void> _unlock({bool recovery = false}) async {
-    final secret = await _ask(
-      recovery ? 'Recovery key' : 'Unlock encryption',
-      recovery ? 'Recovery key' : 'Passphrase',
-      secret: !recovery,
-    );
-    if (secret == null) return;
-    try {
-      await d.unlock(secret, recoveryKey: recovery);
-    } on WrongPassphrase {
-      _toast('That did not work. Check it and try again.');
-    }
-  }
-
-  Future<bool> _sure(String title, String text, String action) async {
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: Text(title),
-        content: SizedBox(width: 460, child: Text(text)),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(context, true),
-            child: Text(action),
-          ),
-        ],
-      ),
-    );
-    return ok ?? false;
-  }
-
-  Future<void> _replaceMirror() async {
-    final ok = await _sure(
-      'Replace the mirror account?',
-      'Use this when the Mirror account is lost, banned or locked out. '
-          'GramDrive signs out the Mirror slot. You then sign in a NEW account '
-          'there, and GramDrive copies everything from the vault to it on '
-          'Telegram\'s servers. Nothing is uploaded again.',
-      'Continue',
-    );
-    if (!ok) return;
-    await d.startReplaceMirror();
-    _toast('Now sign in the new account, then rebuild the mirror.');
-    _openAddMirror();
-  }
-
-  Future<void> _promoteMirror() async {
-    final ok = await _sure(
-      'The Vault account is lost?',
-      'The Mirror account takes over as the Vault, because it already holds '
-          'a full copy and owns its channels. The lost account\'s slot is then '
-          'wiped so you can sign in a NEW account as the mirror, and everything '
-          'is copied to it.\n\nOther devices must use "Forget this drive on '
-          'this device" and then "Recover my existing drive".',
-      'Make the mirror the vault',
-    );
-    if (!ok) return;
-    try {
-      final result = await d.startPromoteMirror();
-      if (!mounted) return;
-      if (result.lostFiles.isNotEmpty) {
-        await showDialog<void>(
-          context: context,
-          builder: (context) => AlertDialog(
-            title: const Text('Some files were incomplete in the mirror'),
-            content: Text(
-              'These are marked unfinished. Upload them again from the '
-              'originals:\n\n${result.lostFiles.take(15).join('\n')}',
-            ),
-            actions: [
-              FilledButton(
-                onPressed: () => Navigator.pop(context),
-                child: const Text('OK'),
-              ),
-            ],
-          ),
-        );
-      }
-      _toast('Now sign in the new account, then rebuild the mirror.');
-      _openAddMirror();
-    } catch (e) {
-      _toast('$e');
-    }
-  }
-
-  Future<void> _forgetHere() async {
-    final ok = await _sure(
-      'Forget this drive on this device?',
-      'Removes the drive, previews and queue from THIS device only. '
-          'Nothing is deleted from Telegram. Afterwards use "Recover my '
-          'existing drive".',
-      'Forget',
-    );
-    if (ok) await d.forgetDriveOnThisDevice();
-  }
-
-  Future<void> _swap() async {
-    final ok = await _sure(
-      'Make the mirror the primary account?',
-      'Both accounts keep every file, so nothing is copied. The accounts '
-          'simply trade roles: the mirror becomes the vault and the vault '
-          'becomes the mirror.\n\nOther devices must use "Forget this drive on '
-          'this device" and then "Recover my existing drive".',
-      'Swap',
-    );
-    if (!ok) return;
-    try {
-      await d.swapRoles();
-      _toast('Done. The mirror is now the primary account.');
-    } catch (e) {
-      _toast('$e');
-    }
-  }
-
-  void _openAddMirror() {
-    Navigator.of(context).push(
-      MaterialPageRoute<void>(builder: (_) => AddMirrorPage(drive: d)),
-    );
-  }
-
-  Widget _recoverySection(BuildContext context) {
-    final step = d.state.recoveryStep;
-    if (!d.mirrorReady && step.isEmpty) {
-      final ready = d.mirror.step == AuthStep.ready;
-      return Card(
-        color: Theme.of(context).colorScheme.secondaryContainer,
-        child: Padding(
-          padding: const EdgeInsets.all(12),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text('Add a mirror account (recommended)',
-                  style: Theme.of(context).textTheme.titleSmall),
-              const SizedBox(height: 4),
-              Text(ready
-                  ? 'The second account is signed in. Copy everything to it now. You can stop and continue later.'
-                  : 'Right now your files exist in only one account. A second account keeps its own copy, so if either account is ever lost, the other still has everything.'),
-              const SizedBox(height: 12),
-              FilledButton(
-                onPressed: d.rebuilding
-                    ? null
-                    : ready
-                        ? () async => _toast(await d.rebuildMirror())
-                        : _openAddMirror,
-                child: Text(d.rebuilding
-                    ? 'Copying…'
-                    : ready
-                        ? 'Copy everything to the mirror'
-                        : 'Add a second account'),
-              ),
-            ],
-          ),
-        ),
-      );
-    }
-    if (step.isNotEmpty) {
-      final ready = d.mirror.step == AuthStep.ready;
-      return Card(
-        color: Theme.of(context).colorScheme.tertiaryContainer,
-        child: Padding(
-          padding: const EdgeInsets.all(12),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text('Replacing the mirror account',
-                  style: Theme.of(context).textTheme.titleSmall),
-              const SizedBox(height: 4),
-              Text(ready
-                  ? 'The new account is signed in. Rebuild the mirror to copy everything to it. You can stop and continue later.'
-                  : 'Sign in the new account first.'),
-              const SizedBox(height: 8),
-              FilledButton(
-                onPressed: d.rebuilding
-                    ? null
-                    : ready
-                        ? () async => _toast(await d.rebuildMirror())
-                        : _openAddMirror,
-                child: Text(d.rebuilding
-                    ? 'Rebuilding…'
-                    : ready
-                        ? 'Rebuild mirror'
-                        : 'Sign in the new account'),
-              ),
-            ],
-          ),
-        ),
-      );
-    }
-    return ExpansionTile(
-      title: const Text('Accounts: swap roles or replace one'),
-      children: [
-        ListTile(
-          title: const Text('Make the mirror the primary account'),
-          subtitle: const Text('Both accounts keep working; they trade roles.'),
-          trailing: OutlinedButton(
-            onPressed: _swap,
-            child: const Text('Swap roles'),
-          ),
-        ),
-        ListTile(
-          title: const Text('The Mirror account is lost'),
-          subtitle: const Text('Sign in a new account and copy everything to it.'),
-          trailing: OutlinedButton(
-            onPressed: _replaceMirror,
-            child: const Text('Replace mirror'),
-          ),
-        ),
-        ListTile(
-          title: const Text('The Vault account is lost'),
-          subtitle: const Text('Make the mirror the vault, then add a new mirror.'),
-          trailing: OutlinedButton(
-            onPressed: _promoteMirror,
-            child: const Text('Use the mirror'),
-          ),
-        ),
-        ListTile(
-          title: const Text('Another device changed accounts'),
-          subtitle: const Text('Forget the drive here, then recover it again.'),
-          trailing: OutlinedButton(
-            onPressed: _forgetHere,
-            child: const Text('Forget on this device'),
-          ),
-        ),
-      ],
-    );
-  }
-
-  Widget _encryptionTile(BuildContext context) {
-    if (!d.hasEncryption) {
-      return ActionTile(
-        icon: Icons.lock_open,
-        title: 'Encryption',
-        subtitle: 'Off. Files are stored as they are. Turn it on to seal them '
-            'before they leave this device.',
-        trailing: OutlinedButton(
-          onPressed: _setUpEncryption,
-          child: const Text('Set up'),
-        ),
-      );
-    }
-    if (d.crypto == null) {
-      return ActionTile(
-        icon: Icons.lock,
-        title: 'Encryption is locked',
-        subtitle: 'Unlock it to upload encrypted files and see their previews.',
-        trailing: Wrap(spacing: 8, children: [
-          FilledButton(onPressed: _unlock, child: const Text('Unlock')),
-          TextButton(
-            onPressed: () => _unlock(recovery: true),
-            child: const Text('Use recovery key'),
-          ),
-        ]),
-      );
-    }
-    return ActionTile(
-      icon: Icons.lock,
-      title: 'Encrypt new uploads',
-      subtitle: d.encryptNew
-          ? 'On. Files are sealed before they leave this device.'
-          : 'Off for new uploads. Existing encrypted files stay encrypted.',
-      trailing: Row(mainAxisSize: MainAxisSize.min, children: [
-        Switch(value: d.encryptNew, onChanged: d.setEncryptNew),
-        const SizedBox(width: 4),
-        TextButton(onPressed: d.lock, child: const Text('Lock')),
-      ]),
-    );
   }
 
   String _statusWord(UploadItem i) {
@@ -792,36 +467,12 @@ class _DrivePanelState extends State<DrivePanel> {
         }
         if (!d.isSetUp) return _firstRun(context);
 
-        final level = d.hasEncryption && d.crypto == null
-            ? Protection.locked
-            : d.state.recoveryStep.isNotEmpty
-                ? Protection.attention
-                : d.mirrorReady
-                    ? Protection.full
-                    : Protection.oneCopy;
-        final encryption = !d.hasEncryption
-            ? 'Off'
-            : d.crypto == null
-                ? 'Locked'
-                : d.encryptNew
-                    ? 'On for new uploads'
-                    : 'Set up, off for new uploads';
         final waiting = d.queue.where((i) => i.status != ItemStatus.done).length;
         final scheme = Theme.of(context).colorScheme;
 
         return Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            ProtectionSummary(
-              level: level,
-              vaultName: d.vault.displayName ?? 'Signed in',
-              mirrorName: d.mirrorReady ? (d.mirror.displayName ?? 'Signed in') : null,
-              encryption: encryption,
-              usedBytes: d.uploadedToday,
-              capBytes: d.dailyCap,
-              sizeLabel: _size,
-            ),
-
             // ---- Upload ----------------------------------------------------
             SectionHeader(
               'Upload',
@@ -869,7 +520,12 @@ class _DrivePanelState extends State<DrivePanel> {
               ),
               OutlinedButton.icon(
                 onPressed: () async {
-                  final dir = await FilePicker.getDirectoryPath();
+                  // Android cannot read an arbitrary folder's real path
+                  // (scoped storage), so it is picked and copied through
+                  // the Storage Access Framework instead.
+                  final dir = AndroidFolderImport.supported
+                      ? await AndroidFolderImport.pickFolderToLocalCache()
+                      : await FilePicker.getDirectoryPath();
                   if (dir == null) return;
                   final before = d.queue.length;
                   await d.addFolder(dir);
@@ -926,82 +582,6 @@ class _DrivePanelState extends State<DrivePanel> {
                           onPressed: () => d.cancelItem(item),
                         ),
                 ),
-
-            // ---- Protection ------------------------------------------------
-            const SectionHeader('Protection'),
-            _encryptionTile(context),
-            const SizedBox(height: 8),
-            _recoverySection(context),
-
-            // ---- Maintenance -----------------------------------------------
-            const SectionHeader('Keep it healthy'),
-            ActionTile(
-              icon: Icons.pie_chart_outline,
-              title: 'Storage overview',
-              subtitle: 'What is in your drive, how safe it is, and what could be tidied.',
-              onTap: () => Navigator.of(context).push(
-                MaterialPageRoute<void>(builder: (_) => StoragePage(drive: d)),
-              ),
-            ),
-            ActionTile(
-              icon: Icons.health_and_safety_outlined,
-              title: 'Check my drive',
-              subtitle: 'One screen that says whether your files are safe, with a '
-                  'fix button beside anything that is not.',
-              onTap: () => Navigator.of(context).push(
-                MaterialPageRoute<void>(builder: (_) => CheckupPage(drive: d)),
-              ),
-            ),
-            ActionTile(
-              icon: Icons.restore,
-              title: 'Restore test',
-              subtitle: 'Get a few files back out of Telegram, from both copies, and '
-                  'prove they are exactly what you stored.',
-              onTap: () => Navigator.of(context).push(
-                MaterialPageRoute<void>(builder: (_) => RestoreTestPage(drive: d)),
-              ),
-            ),
-            if (!Platform.isAndroid)
-              ActionTile(
-                icon: Icons.save_alt,
-                title: 'Save an offline copy',
-                subtitle: 'Copy everything to a disk of your own, so a copy '
-                    'exists outside Telegram too.',
-                onTap: () => Navigator.of(context).push(
-                  MaterialPageRoute<void>(
-                    builder: (_) => ExportPage(drive: d, job: exportJob),
-                  ),
-                ),
-              ),
-            ActionTile(
-              icon: Icons.content_copy_outlined,
-              title: 'Find duplicates',
-              subtitle: 'Find files stored more than once, and tidy them up. '
-                  'Extras go to the Trash.',
-              onTap: () => Navigator.of(context).push(
-                MaterialPageRoute<void>(builder: (_) => DuplicatesPage(drive: d)),
-              ),
-            ),
-            ActionTile(
-              icon: Icons.fact_check_outlined,
-              title: 'Verify backups',
-              subtitle: 'Check that every file is still in the vault and the '
-                  'mirror, and repair the mirror if copies are missing.',
-              onTap: _verify,
-            ),
-            ActionTile(
-              icon: Icons.sync,
-              title: 'Sync with Telegram',
-              subtitle: 'Bring this device up to date with your other devices.',
-              onTap: () async => _toast(await d.syncIndex()),
-            ),
-            if (d.mirrorReady)
-              ActionTile(
-                icon: Icons.copy_all_outlined,
-                title: 'Sync mirror',
-                subtitle: 'Copy anything the mirror does not have yet.',
-                onTap: d.syncMirror,
-              ),
           ],
         );
       },
